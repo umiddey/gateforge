@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.25.1
+
+- **Fixed: a `Table` from a library outside SQLAlchemy no longer voids the
+  `unreferenced` run; an aliased SQLAlchemy `Table` now does.** The guard
+  reads the import, not only the name. A `Table` or `table` callee is
+  foreign when every binding of its root name is an absolute import from
+  outside the SQLAlchemy family (the root `sqlmodel`, or any root containing
+  `alchemy`) and no scanned module can re-export it. `from rich.table import
+  Table` then `Table(*cols)` no longer voids. `from sqlalchemy import Table
+  as T` then `T(name, md)` voids. Unknown provenance still voids. This
+  changes what counts as proof: a foreign `Table` call can now certify. The
+  maintainer's ruling of 2026-11-28 covers that change.
+- **Added: a void `unreferenced` run names its constructs.** Each construct
+  that voids the run (`registry-walk`, `computed-write`, `computed-table`,
+  `module-getattr`) is attached, with its file and line, to every target
+  table that nothing names. The `INCOMPLETE_PROOF_SCOPE` detail lists them:
+  `the unreferenced check is void for this scan: <kind> at <file>:<line>`.
+  The attached signals certify nothing and add no finding or unresolved
+  entry; the detail text is the only change a user sees.
+
 ## 0.25.0
 
 - **Added: `writes:` on an `endpoints.rules[]` entry declares a
