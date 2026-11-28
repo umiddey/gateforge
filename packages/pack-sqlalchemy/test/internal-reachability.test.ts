@@ -730,4 +730,41 @@ describe('unreferenced tables', () => {
     );
     for (const { label, sigs } of runs) expect(unreferenced(sigs), label).toHaveLength(0);
   });
+
+  it('R121 each construct kind voids once per table nothing names, and names its line', async () => {
+    const body = [
+      'import sqlalchemy as sa',
+      'from app import service',
+      '',
+      '',
+      'def run(cur, name, md, attr):',
+      '    cur.execute(f"INSERT INTO {name} (a) VALUES (1)")',
+      '    tables = Base.metadata.sorted_tables',
+      '    made = sa.Table(name, md)',
+      '    value = getattr(service, attr)',
+      '    return tables, made, value',
+      '',
+    ].join('\n');
+    const sigs = await runWithFiles({ 'app/dyn.py': body, 'app/service.py': 'VALUE = 1\n' });
+    expect(unreferenced(sigs)).toHaveLength(0);
+    const expected = [
+      { line: 6, construct: 'computed-write' },
+      { line: 7, construct: 'registry-walk' },
+      { line: 8, construct: 'computed-table' },
+      { line: 9, construct: 'module-getattr' },
+    ];
+    for (const hit of [hits(sigs, 'orphan_ledger', 'OrphanLedger'), hits(sigs, 'loose_rows')]) {
+      expect(hit.map((s) => s.location)).toMatchObject(expected.map(({ line }) => ({ file: 'app/dyn.py', line })));
+      expect(hit.map((s) => s.assertion)).toEqual(expected.map(({ construct }) => ({ voidCategory: 'unreferenced', construct })));
+      expect(hit.map((s) => s.basis)).toEqual(expected.map(() => 'code-negative-closed-world'));
+    }
+    const named: [string, string][] = [
+      ['used_things', 'UsedThing'],
+      ['named_in_text', 'NamedInText'],
+      ['script_only', 'ScriptOnly'],
+      ['imported_script_only', 'ImportedScriptOnly'],
+      ['js_named', 'JsNamed'],
+    ];
+    for (const [table, cls] of named) expect(hits(sigs, table, cls), table).toHaveLength(0);
+  });
 });

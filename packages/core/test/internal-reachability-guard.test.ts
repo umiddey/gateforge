@@ -34,13 +34,14 @@ function signal(
   target: Record<string, string>,
   detector: string,
   location: Record<string, unknown>,
+  basis = 'code-positive',
 ): ClassificationSignal {
   return {
     schemaVersion: 1,
     target,
     dimension,
     assertion,
-    basis: 'code-positive',
+    basis,
     source: detector,
     location,
     detector: { id: detector, version: '0.2.0' },
@@ -116,6 +117,22 @@ function decisionText(result: unknown, name: string): string {
   const found = decisions.find((d) => d.name === name);
   expect(found).toBeDefined();
   return JSON.stringify(found);
+}
+
+const UNREFERENCED_GRANT = {
+  ...policy,
+  trustedInternalEntryPoints: [{ category: 'unreferenced', detector: SQL_DETECTOR }],
+} as unknown as ClassifierPolicy;
+
+function voidSignal(construct: string, line: number, detector = SQL_DETECTOR): ClassificationSignal {
+  return signal(
+    'internality' as ClassificationSignal['dimension'],
+    { voidCategory: 'unreferenced', construct } as unknown as SignalAssertion,
+    { resourceName: TABLE },
+    detector,
+    { file: 'app/dyn.py', line, col: 1 },
+    'code-negative-closed-world',
+  );
 }
 
 describe('internal reachability guard', () => {
@@ -205,5 +222,37 @@ describe('internal reachability guard', () => {
     expect(block?.detail).toContain('unreferenced at app/models.py:1');
     expect(block?.detail).toContain('trusted unreferenced patterns: migrations/**');
     expect(block?.locations).toEqual([models]);
+  });
+
+  it('G6 a void unreferenced run names each construct in the INCOMPLETE_PROOF_SCOPE detail, in location order', () => {
+    const withVoids = classifyResources({
+      ...input(false, [primaryKey, hardDelete, voidSignal('registry-walk', 9), voidSignal('computed-write', 4)]),
+      policy: UNREFERENCED_GRANT,
+    } as unknown as ClassifyResourcesInput);
+    const without = classifyResources({
+      ...input(false, [primaryKey, hardDelete]),
+      policy: UNREFERENCED_GRANT,
+    } as unknown as ClassifyResourcesInput);
+    const found = withVoids.decisions.find((d) => d.name === TABLE);
+    const detail = found?.blocks.find((b) => b.code === 'INCOMPLETE_PROOF_SCOPE')?.detail;
+    expect(detail).toContain(
+      'the unreferenced check is void for this scan: computed-write at app/dyn.py:4; registry-walk at app/dyn.py:9; decision: user-facing (conservative)',
+    );
+    expect(found?.decisionFingerprint).toBe(without.decisions.find((d) => d.name === TABLE)?.decisionFingerprint);
+  });
+
+  it('G7 void signals from a detector no trusted entry binds leave the detail unchanged', () => {
+    const foreign = [voidSignal('registry-walk', 9, 'other.detector'), voidSignal('computed-write', 4, 'other.detector')];
+    const withForeign = classifyResources({
+      ...input(false, [primaryKey, hardDelete, ...foreign]),
+      policy: UNREFERENCED_GRANT,
+    } as unknown as ClassifyResourcesInput);
+    const without = classifyResources({
+      ...input(false, [primaryKey, hardDelete]),
+      policy: UNREFERENCED_GRANT,
+    } as unknown as ClassifyResourcesInput);
+    const detailWith = withForeign.decisions.find((d) => d.name === TABLE)?.blocks.find((b) => b.code === 'INCOMPLETE_PROOF_SCOPE')?.detail;
+    const detailWithout = without.decisions.find((d) => d.name === TABLE)?.blocks.find((b) => b.code === 'INCOMPLETE_PROOF_SCOPE')?.detail;
+    expect(detailWith).toBe(detailWithout);
   });
 });
