@@ -1471,6 +1471,30 @@ function classifyOne(
       const entry = ctx.trustedEntries.find((candidate) => candidate.category === category);
       return entry === undefined || (entry.patterns !== undefined && !entry.patterns.some((pattern) => globMatch(signal.location.file, pattern)));
     });
+    const voidByCategory = new Map<string, { location: Location; text: string }[]>();
+    for (const signal of signals) {
+      if (signal.dimension !== 'internality' || signal.basis !== 'code-negative-closed-world') continue;
+      const record = assertionRecord(signal.assertion);
+      const category = record?.voidCategory;
+      if (typeof category !== 'string' || typeof record?.construct !== 'string') continue;
+      const bound = ctx.trustedEntries.some(
+        (entry) => entry.category === category && entry.detector === signal.detector.id,
+      );
+      if (!bound) continue;
+      const items = voidByCategory.get(category) ?? [];
+      items.push({ location: signal.location, text: `${record.construct} at ${locationText(signal.location)}` });
+      voidByCategory.set(category, items);
+    }
+    const voidDetail = [...voidByCategory.keys()]
+      .toSorted(compareStrings)
+      .map((category) => {
+        const items = (voidByCategory.get(category) ?? []).toSorted((a, b) =>
+          compareLocations(a.location, b.location),
+        );
+        const texts = [...new Set(items.map((item) => item.text))];
+        return `the ${category} check is void for this scan: ${texts.join('; ')}; `;
+      })
+      .join('');
     if (!ctx.scanComplete) {
       exposure = 'user-facing';
       rules.push(RULES.exposureDefault);
@@ -1537,6 +1561,7 @@ function classifyOne(
             ? 'internal intent cannot be certified: no trusted-internal reachability signal ' +
               `binds this resource (declared categories: ` +
               `${[...ctx.trustedCategories].sort(compareStrings).join(', ') || '<none>'}); ` +
+              voidDetail +
               'decision: user-facing (conservative)'
             : 'internal intent cannot be certified: positive lifecycle mutation signal(s) exist ' +
               'in scope, so reachable entry points are not exclusively internal; ' +

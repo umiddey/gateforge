@@ -238,7 +238,9 @@ describe('internal reachability guard', () => {
     expect(detail).toContain(
       'the unreferenced check is void for this scan: computed-write at app/dyn.py:4; registry-walk at app/dyn.py:9; decision: user-facing (conservative)',
     );
-    expect(found?.decisionFingerprint).toBe(without.decisions.find((d) => d.name === TABLE)?.decisionFingerprint);
+    const fingerprint = found?.classification?.decisionFingerprint;
+    expect(fingerprint).toBeDefined();
+    expect(fingerprint).toBe(without.decisions.find((d) => d.name === TABLE)?.classification?.decisionFingerprint);
   });
 
   it('G7 void signals from a detector no trusted entry binds leave the detail unchanged', () => {

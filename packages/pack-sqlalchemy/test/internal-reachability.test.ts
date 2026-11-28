@@ -745,7 +745,8 @@ describe('unreferenced tables', () => {
       '    return tables, made, value',
       '',
     ].join('\n');
-    const sigs = await runWithFiles({ 'app/dyn.py': body, 'app/service.py': 'VALUE = 1\n' });
+    // The fixture's app/service.py stays: it names the tables checked as referenced below.
+    const sigs = await runWithFiles({ 'app/dyn.py': body });
     expect(unreferenced(sigs)).toHaveLength(0);
     const expected = [
       { line: 6, construct: 'computed-write' },
@@ -754,9 +755,11 @@ describe('unreferenced tables', () => {
       { line: 9, construct: 'module-getattr' },
     ];
     for (const hit of [hits(sigs, 'orphan_ledger', 'OrphanLedger'), hits(sigs, 'loose_rows')]) {
-      expect(hit.map((s) => s.location)).toMatchObject(expected.map(({ line }) => ({ file: 'app/dyn.py', line })));
-      expect(hit.map((s) => s.assertion)).toEqual(expected.map(({ construct }) => ({ voidCategory: 'unreferenced', construct })));
-      expect(hit.map((s) => s.basis)).toEqual(expected.map(() => 'code-negative-closed-world'));
+      // The scan orders signals canonically (by construct), not by line: compare in line order.
+      const inLineOrder = hit.toSorted((a, b) => (a.location as { line: number }).line - (b.location as { line: number }).line);
+      expect(inLineOrder.map((s) => s.location)).toMatchObject(expected.map(({ line }) => ({ file: 'app/dyn.py', line })));
+      expect(inLineOrder.map((s) => s.assertion)).toEqual(expected.map(({ construct }) => ({ voidCategory: 'unreferenced', construct })));
+      expect(inLineOrder.map((s) => s.basis)).toEqual(expected.map(() => 'code-negative-closed-world'));
     }
     const named: [string, string][] = [
       ['used_things', 'UsedThing'],
