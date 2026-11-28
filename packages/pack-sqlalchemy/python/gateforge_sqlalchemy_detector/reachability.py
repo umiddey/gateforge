@@ -15,12 +15,21 @@ from __future__ import annotations
 
 import ast
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 
 from . import PLUGIN_ID
 from .scan import _module_to_relpath, _signal, loc
 
 SA_MODULES = frozenset({"sqlalchemy", "sqlalchemy.orm"})
+TABLE_NAMES = frozenset({"Table", "table"})
+
+
+def _in_sa_family(module):
+    """D2: the root is ``sqlmodel`` or contains ``alchemy`` (sqlalchemy, flask_sqlalchemy, geoalchemy2, ...)."""
+    root = module.split(".")[0]
+    return root == "sqlmodel" or "alchemy" in root
+
+
 # A `__main__` block that reaches one of these starts a server: no entry point.
 SERVER_NAMES = frozenset({"run", "serve", "serve_forever"})
 WRITE_CALLS = frozenset({"insert", "update", "delete"})
@@ -738,6 +747,7 @@ class _References:
     def __init__(self, walker, others, root):
         self.walker = walker
         self.void = False
+        self._bindings_by_rel = {}  # file -> (import bindings, other binding counts, star import)
         self.classes = {}  # a target's ClassDef -> its symbol
         self.own = set()  # ids of a Table() target's own binding name and name argument
         self.targets = self._targets()
@@ -848,10 +858,73 @@ class _References:
         if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp)) and COMPUTED_WRITE.match(_template(node)):
             self.void = True
 
+    def _bindings(self, rel, name):
+        """The import bindings of ``name`` in ``rel``, as ``(module, imported, level)``, and how many other bindings it has.
+
+        One walk per file. Parameters count as other bindings. A star import
+        binds names the walk cannot see, so it counts for every name.
+        """
+        if rel not in self._bindings_by_rel:
+            imports, others, star = defaultdict(list), Counter(), False
+            for node in ast.walk(self.walker.trees[rel]):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        head = alias.name.split(".")[0]
+                        imports[alias.asname or head].append((alias.name if alias.asname else head, None, 0))
+                elif isinstance(node, ast.ImportFrom):
+                    star = star or any(alias.name == "*" for alias in node.names)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imports[alias.asname or alias.name].append((node.module or "", alias.name, node.level))
+                elif isinstance(node, ast.arg):
+                    others[node.arg] += 1
+                else:
+                    others.update(_bound_names([node]))
+            self._bindings_by_rel[rel] = (imports, others, star)
+        imports, others, star = self._bindings_by_rel[rel]
+        return imports.get(name, []), others[name] + int(star)
+
+    def _may_be_scanned(self, dotted):
+        """True when a scanned module is ``dotted`` or one of its dotted prefixes: it could re-export SQLAlchemy's Table."""
+        parts = dotted.split(".")
+        return any(".".join(parts[:i]) in self.modules for i in range(1, len(parts) + 1))
+
+    def _table_callee(self, rel, func):
+        """``sqlalchemy``, ``foreign`` or ``unknown`` for a callee that may build a table; None for any other callee.
+
+        D1=a, D2=a. ``sqlalchemy``: an absolute import of the callee's root name
+        from the SQLAlchemy family names ``Table`` or ``table`` (a bare callee)
+        or the callee's final name is one of them (an attribute). ``foreign``:
+        the root is bound only by absolute imports outside the family that no
+        scanned module can re-export. ``unknown``: anything else.
+        """
+        final = _final_name(func)
+        root = func
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name):
+            return "unknown" if final in TABLE_NAMES else None
+        imports, others = self._bindings(rel, root.id)
+        bare = isinstance(func, ast.Name)
+        if any(
+            level == 0 and _in_sa_family(module) and ((imported in TABLE_NAMES) if bare else (final in TABLE_NAMES))
+            for module, imported, level in imports
+        ):
+            return "sqlalchemy"
+        if final not in TABLE_NAMES:
+            return None
+        foreign = all(
+            level == 0
+            and not _in_sa_family(module)
+            and not self._may_be_scanned(f"{module}.{imported}" if imported else module)
+            for module, imported, level in imports
+        )
+        return "foreign" if imports and not others and foreign else "unknown"
+
     def _computed_lookup(self, rel, call):
-        """True for ``table(<non-literal>)``, ``Table(<non-literal>, ...)`` and ``getattr(<scanned module>, <non-literal>)``."""
+        """True for a SQLAlchemy or unknown-provenance table constructor (``_table_callee``) with a non-literal first argument, and for ``getattr(<scanned module>, <non-literal>)``."""
         func, args = call.func, call.args
-        if _final_name(func) in ("table", "Table"):
+        if self._table_callee(rel, func) in ("sqlalchemy", "unknown"):
             return bool(args) and _str_const(args[0]) is None
         if not (isinstance(func, ast.Name) and func.id == "getattr" and len(args) >= 2 and isinstance(args[0], ast.Name)):
             return False
