@@ -215,4 +215,16 @@ describe('internal reachability end-to-end (classify --json)', () => {
       expect(decision(result, 'orphan_ledger')).toContain('"exposure":"internal"');
     });
   });
+
+  it('X9 a computed INSERT in a serving module names its construct and location in the detail', async () => {
+    await withTempRepo({}, async (repo) => {
+      const tables = ['orphan_ledger'];
+      const grant = `  - category: unreferenced\n    detector: ${SQL}`;
+      setupRepo(repo, policyYml(grant, tables, 'models.py'), UNREFERENCED, tables);
+      writeRepoFile(repo, 'app/loader.py', 'def load(cur, name):\n    cur.execute(f"INSERT INTO {name} (a) VALUES (1)")\n');
+      const result = await runCli(repo, ['classify', '--json']);
+      expect(decision(result, 'orphan_ledger')).not.toContain('"exposure":"internal"');
+      expect(decision(result, 'orphan_ledger')).toContain('computed-write at app/loader.py:2');
+    });
+  });
 });

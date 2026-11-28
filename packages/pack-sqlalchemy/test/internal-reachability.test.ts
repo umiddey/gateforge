@@ -525,17 +525,18 @@ describe('unreferenced tables', () => {
   const run = (root = F5) => discover(root, GRANT, undefined, filesUnder(root, ''));
   const modelsLine = (start: string) =>
     readFileSync(join(F5, 'models.py'), 'utf8').split('\n').findIndex((l) => l.startsWith(start)) + 1;
-  // The fixture plus one extra module, built outside the repo.
-  const runWith = async (rel: string, source: string) => {
+  // The fixture plus extra modules, built outside the repo.
+  const runWithFiles = async (files: Record<string, string>) => {
     const copy = mkdtempSync(join(tmpdir(), 'gf-unreferenced-'));
     try {
       cpSync(F5, copy, { recursive: true });
-      writeFileSync(join(copy, rel), source);
+      for (const [rel, source] of Object.entries(files)) writeFileSync(join(copy, rel), source);
       return await run(copy);
     } finally {
       rmSync(copy, { recursive: true, force: true });
     }
   };
+  const runWith = (rel: string, source: string) => runWithFiles({ [rel]: source });
 
   it('R106 orphan_ledger and loose_rows are unreferenced at their definitions', async () => {
     const sigs = await run();
@@ -655,5 +656,118 @@ describe('unreferenced tables', () => {
       ].join('\n'),
     );
     expect(unreferenced(sigs)).toHaveLength(0);
+  });
+
+  it('R118 a foreign Table does not void: rich.table is not SQLAlchemy', async () => {
+    const sigs = await runWith(
+      'app/report.py',
+      [
+        'from rich.table import Table',
+        'import rich.table as rt',
+        '',
+        '',
+        'def render(cols):',
+        '    first = Table(*cols)',
+        '    second = rt.Table(*cols)',
+        '    return first, second',
+        '',
+      ].join('\n'),
+    );
+    expect(hits(sigs, 'orphan_ledger', 'OrphanLedger')).toHaveLength(1);
+    expect(hits(sigs, 'loose_rows')).toHaveLength(1);
+  });
+
+  it('R119 every SQLAlchemy-bound Table form voids every unreferenced signal', async () => {
+    const forms: [string, string][] = [
+      ['from sqlalchemy import Table as T', 'T(name, md)'],
+      ['import sqlalchemy as sa', 'sa.Table(name, md)'],
+      ['from sqlalchemy.sql import table', 'table(name)'],
+      ['from sqlalchemy import sql', 'sql.table(name)'],
+      ['from sqlmodel import Table', 'Table(name, md)'],
+    ];
+    // Sequential: discover() changes the working directory, so the temp copies cannot overlap.
+    const runs = await forms.reduce<Promise<{ form: string; sigs: Sig[] }[]>>(
+      async (done, [imp, call]) => [
+        ...(await done),
+        {
+          form: `${imp} / ${call}`,
+          sigs: await runWith('app/loader.py', [imp, '', '', 'def load(name, md):', `    return ${call}`, ''].join('\n')),
+        },
+      ],
+      Promise.resolve([]),
+    );
+    for (const { form, sigs } of runs) expect(unreferenced(sigs), form).toHaveLength(0);
+  });
+
+  it('R120 unknown provenance still voids every unreferenced signal', async () => {
+    const cases: [string, Record<string, string>][] = [
+      [
+        'db.Table on a non-import',
+        { 'app/loader.py': ['def load(name, md):', '    db = make_db()', '    return db.Table(name, md)', ''].join('\n') },
+      ],
+      [
+        'a relative import',
+        { 'app/loader.py': ['from .shapes import Table', '', '', 'def load(name):', '    return Table(name)', ''].join('\n') },
+      ],
+      [
+        'a scanned module',
+        {
+          'app/loader.py': ['from app.service import Table', '', '', 'def load(name):', '    return Table(name)', ''].join('\n'),
+          'app/service.py': 'Table = object\n',
+        },
+      ],
+      [
+        'a parameter named Table',
+        {
+          'app/loader.py': ['from rich.table import Table', '', '', 'def load(Table, name):', '    return Table(name)', ''].join('\n'),
+        },
+      ],
+    ];
+    // Sequential: discover() changes the working directory, so the temp copies cannot overlap.
+    const runs = await cases.reduce<Promise<{ label: string; sigs: Sig[] }[]>>(
+      async (done, [label, files]) => [...(await done), { label, sigs: await runWithFiles(files) }],
+      Promise.resolve([]),
+    );
+    for (const { label, sigs } of runs) expect(unreferenced(sigs), label).toHaveLength(0);
+  });
+
+  it('R121 each construct kind voids once per table nothing names, and names its line', async () => {
+    const body = [
+      'import sqlalchemy as sa',
+      'from app import service',
+      '',
+      '',
+      'def run(cur, name, md, attr):',
+      '    cur.execute(f"INSERT INTO {name} (a) VALUES (1)")',
+      '    tables = Base.metadata.sorted_tables',
+      '    made = sa.Table(name, md)',
+      '    value = getattr(service, attr)',
+      '    return tables, made, value',
+      '',
+    ].join('\n');
+    // The fixture's app/service.py stays: it names the tables checked as referenced below.
+    const sigs = await runWithFiles({ 'app/dyn.py': body });
+    expect(unreferenced(sigs)).toHaveLength(0);
+    const expected = [
+      { line: 6, construct: 'computed-write' },
+      { line: 7, construct: 'registry-walk' },
+      { line: 8, construct: 'computed-table' },
+      { line: 9, construct: 'module-getattr' },
+    ];
+    for (const hit of [hits(sigs, 'orphan_ledger', 'OrphanLedger'), hits(sigs, 'loose_rows')]) {
+      // The scan orders signals canonically (by construct), not by line: compare in line order.
+      const inLineOrder = hit.toSorted((a, b) => (a.location as { line: number }).line - (b.location as { line: number }).line);
+      expect(inLineOrder.map((s) => s.location)).toMatchObject(expected.map(({ line }) => ({ file: 'app/dyn.py', line })));
+      expect(inLineOrder.map((s) => s.assertion)).toEqual(expected.map(({ construct }) => ({ voidCategory: 'unreferenced', construct })));
+      expect(inLineOrder.map((s) => s.basis)).toEqual(expected.map(() => 'code-negative-closed-world'));
+    }
+    const named: [string, string][] = [
+      ['used_things', 'UsedThing'],
+      ['named_in_text', 'NamedInText'],
+      ['script_only', 'ScriptOnly'],
+      ['imported_script_only', 'ImportedScriptOnly'],
+      ['js_named', 'JsNamed'],
+    ];
+    for (const [table, cls] of named) expect(hits(sigs, table, cls), table).toHaveLength(0);
   });
 });

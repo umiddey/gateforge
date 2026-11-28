@@ -2114,11 +2114,54 @@ run:
   `.tables` on `metadata`;
 - `getattr(<module>, <non-literal>)`, where `<module>` is a name imported
   from the scanned code;
-- `table(<non-literal>)` or `Table(<non-literal>, ...)`.
+- `table(<non-literal>)` or `Table(<non-literal>, ...)`, unless the callee
+  is proven foreign (next paragraph).
 
-The guard matches by shape, so it can void a run for code that touches no
-table: any function named `table` or `Table` called with a non-literal
-first argument, and any string that starts like `COPY {x}`.
+The guard matches by shape. It voids for any `Table`- or `table`-named
+constructor with a non-literal first argument that the provenance check
+does not prove foreign, even one that touches no table, and for any string
+that starts like `COPY {x}`.
+
+**Which `Table` is SQLAlchemy's.** A `Table` or `table` callee is read from
+the imports of its root name in its file. Three cases:
+
+- SQLAlchemy-bound (voids): a `Table` or `table` imported from a SQLAlchemy
+  module under any alias (`from sqlalchemy import Table as T`), or an
+  attribute whose final name is `Table` or `table` on such a module
+  (`sa.Table`, `sql.table`, `sqlalchemy.sql.table`, `sqlmodel.Table`). A
+  SQLAlchemy module has the root `sqlmodel` or a root containing `alchemy`
+  (`sqlalchemy`, `flask_sqlalchemy`, `geoalchemy2`, `sqlalchemy_utils`).
+- Foreign (does not void): every binding of the root name in the file is an
+  absolute import from outside that family, and no scanned module could
+  re-export it. `from rich.table import Table` with `Table(*cols)` is foreign.
+- Unknown (voids, fails closed): anything else. That includes `db.Table(...)`
+  on a value that is not an import (a Flask-SQLAlchemy instance attribute),
+  a relative import, an import from a scanned module, a local `def`, class,
+  assignment or parameter of the same name, a star import, and a name with
+  no binding.
+
+**What a void run says.** Each construct that voids the run is attached to
+every target table that nothing names: one signal per construct location,
+and the table's `INCOMPLETE_PROOF_SCOPE` detail reads
+`the unreferenced check is void for this scan: <kind> at <file>:<line>; ...`,
+in location order. The four kinds:
+
+- `registry-walk`: `.sorted_tables`, `.mappers`, `._class_registry`,
+  `.__subclasses__`, or `.tables` on `metadata`;
+- `computed-write`: an `INSERT INTO`, `MERGE INTO`, `COPY` or `\COPY` string
+  with a computed target;
+- `computed-table`: `table(...)` or `Table(...)` with a non-literal first
+  argument, SQLAlchemy-bound or unknown;
+- `module-getattr`: `getattr(<scanned module>, <non-literal>)`.
+
+These signals name the cause and certify nothing. They carry no `category`,
+and a void run adds no `findings` or `unresolved` entry, so the table stays
+`INCOMPLETE_PROOF_SCOPE` with `decision: user-facing (conservative)`. Their
+basis is `code-negative-closed-world`, the one basis the signal schema
+reserves for suppression. The core reads it only for this text. It is not
+reachability (that needs `code-positive`). A core that started to read this
+basis as suppressive or as reachability would certify the tables a void run
+blocked.
 
 **Limits.** These can reach a table without naming it, and the detector does
 not see them:
@@ -2133,6 +2176,14 @@ not see them:
 - a database trigger, rule or function created in a revision module (these
   are not read) or outside the scanned files;
 - code outside the detector's input paths.
+
+**Provenance limits.** The guard does not see these `Table` calls, so they
+do not void the run:
+
+- a `Table` bound through an assignment alias (`T = sa.Table`, then
+  `T(name, md)`): the callee's name is `T`, not `Table`;
+- a `Table` that a package outside the SQLAlchemy family re-exports from
+  SQLAlchemy: the import reads as foreign.
 
 
 ## Hidden resources (the `hiddenRules:` section)

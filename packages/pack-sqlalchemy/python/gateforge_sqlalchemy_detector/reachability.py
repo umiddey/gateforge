@@ -15,12 +15,21 @@ from __future__ import annotations
 
 import ast
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 
 from . import PLUGIN_ID
 from .scan import _module_to_relpath, _signal, loc
 
 SA_MODULES = frozenset({"sqlalchemy", "sqlalchemy.orm"})
+TABLE_NAMES = frozenset({"Table", "table"})
+
+
+def _in_sa_family(module):
+    """D2: the root is ``sqlmodel`` or contains ``alchemy`` (sqlalchemy, flask_sqlalchemy, geoalchemy2, ...)."""
+    root = module.split(".")[0]
+    return root == "sqlmodel" or "alchemy" in root
+
+
 # A `__main__` block that reaches one of these starts a server: no entry point.
 SERVER_NAMES = frozenset({"run", "serve", "serve_forever"})
 WRITE_CALLS = frozenset({"insert", "update", "delete"})
@@ -70,7 +79,8 @@ def reachability_signals(indexes, trees, tables, categories, others, root):
             writer of the table. ``unreferenced`` gives a signal at the
             definition of each table that no serving module names; granting
             it trusts only alembic-shaped revision modules as operator code,
-            and scripts are serving code (see ``_References``).
+            and scripts are serving code (see ``_References``). A run void for it
+            gives non-certifying signals naming each construct instead.
         others: Relpaths of the non-test inputs that are not in ``indexes``.
             Read as bytes, and only for ``unreferenced``.
         root: The scan root ``others`` resolve under.
@@ -252,9 +262,9 @@ def _table_key(table):
     return (table[0], table[1] or "", table[2])
 
 
-def _table_signal(table, category, location):
+def _table_signal(table, assertion, location, basis="code-positive"):
     relpath, symbol, name = table
-    signal = _signal("internality", category, "code-positive", PLUGIN_ID, location, name, symbol)
+    signal = _signal("internality", assertion, basis, PLUGIN_ID, location, name, symbol)
     if symbol is not None:
         # A declarative class target carries its symbol only: the bare table
         # name would bind the signal to every same-named table in the scan.
@@ -731,13 +741,16 @@ class _References:
     scanned module imports or names in a string. Every other module is
     serving code, scripts included: nothing in the scan shows what launches one.
 
-    The guard: one construct that can reach a table without naming it (see
-    ``_visit``) voids every signal of the run.
+    The guard: a construct that can reach a table without naming it (see
+    ``_visit``) voids the run. A void run emits no ``unreferenced`` signal; it
+    gives each target nothing names one non-certifying signal per construct
+    (``signals``), so the core can name the construct but never certify.
     """
 
     def __init__(self, walker, others, root):
         self.walker = walker
-        self.void = False
+        self.void = []  # (relpath, node, construct kind) per construct that can reach a table unnamed
+        self._bindings_by_rel = {}  # file -> (import bindings, other binding counts, star import)
         self.classes = {}  # a target's ClassDef -> its symbol
         self.own = set()  # ids of a Table() target's own binding name and name argument
         self.targets = self._targets()
@@ -829,45 +842,116 @@ class _References:
             stack.extend((child, region) for child in ast.iter_child_nodes(node))
 
     def _visit(self, rel, node, region):
-        """Notes the reference one node makes; sets ``void`` when it can reach a table unnamed."""
+        """Notes the reference one node makes; records in ``void`` a construct that can reach a table unnamed."""
         text = _str_const(node)
         if isinstance(node, ast.Name):
             _note(self.idents, node.id, region)
         elif isinstance(node, ast.Attribute):
             _note(self.idents, node.attr, region)
             if node.attr in REGISTRY_ATTRS or (node.attr == "tables" and _final_name(node.value) == "metadata"):
-                self.void = True
+                self.void.append((rel, node, "registry-walk"))
         elif isinstance(node, ast.alias) and node.asname is not None:
             # ``from models import Row as R``: the uses then say ``R``, never ``Row``.
             _note(self.idents, node.name, region)
-        elif isinstance(node, ast.Call) and self._computed_lookup(rel, node):
-            self.void = True
+        elif isinstance(node, ast.Call):
+            kind = self._computed_lookup(rel, node)
+            if kind is not None:
+                self.void.append((rel, node, kind))
         elif text is not None:
             for word in WORD.findall(text.lower()):
                 _note(self.words, word, region)
         if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp)) and COMPUTED_WRITE.match(_template(node)):
-            self.void = True
+            self.void.append((rel, node, "computed-write"))
+
+    def _bindings(self, rel, name):
+        """The import bindings of ``name`` in ``rel``, as ``(module, imported, level)``, and how many other bindings it has.
+
+        One walk per file. Parameters count as other bindings. A star import
+        binds names the walk cannot see, so it counts for every name.
+        """
+        if rel not in self._bindings_by_rel:
+            imports, others, star = defaultdict(list), Counter(), False
+            for node in ast.walk(self.walker.trees[rel]):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        head = alias.name.split(".")[0]
+                        imports[alias.asname or head].append((alias.name if alias.asname else head, None, 0))
+                elif isinstance(node, ast.ImportFrom):
+                    star = star or any(alias.name == "*" for alias in node.names)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imports[alias.asname or alias.name].append((node.module or "", alias.name, node.level))
+                elif isinstance(node, ast.arg):
+                    others[node.arg] += 1
+                else:
+                    others.update(_bound_names([node]))
+            self._bindings_by_rel[rel] = (imports, others, star)
+        imports, others, star = self._bindings_by_rel[rel]
+        return imports.get(name, []), others[name] + int(star)
+
+    def _may_be_scanned(self, dotted):
+        """True when a scanned module is ``dotted`` or one of its dotted prefixes: it could re-export SQLAlchemy's Table."""
+        parts = dotted.split(".")
+        return any(".".join(parts[:i]) in self.modules for i in range(1, len(parts) + 1))
+
+    def _table_callee(self, rel, func):
+        """``sqlalchemy``, ``foreign`` or ``unknown`` for a callee that may build a table; None for any other callee.
+
+        D1=a, D2=a. ``sqlalchemy``: an absolute import of the callee's root name
+        from the SQLAlchemy family names ``Table`` or ``table`` (a bare callee)
+        or the callee's final name is one of them (an attribute). ``foreign``:
+        the root is bound only by absolute imports outside the family that no
+        scanned module can re-export. ``unknown``: anything else.
+        """
+        final = _final_name(func)
+        root = func
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name):
+            return "unknown" if final in TABLE_NAMES else None
+        imports, others = self._bindings(rel, root.id)
+        bare = isinstance(func, ast.Name)
+        if any(
+            level == 0 and _in_sa_family(module) and ((imported in TABLE_NAMES) if bare else (final in TABLE_NAMES))
+            for module, imported, level in imports
+        ):
+            return "sqlalchemy"
+        if final not in TABLE_NAMES:
+            return None
+        foreign = all(
+            level == 0
+            and not _in_sa_family(module)
+            and not self._may_be_scanned(f"{module}.{imported}" if imported else module)
+            for module, imported, level in imports
+        )
+        return "foreign" if imports and not others and foreign else "unknown"
 
     def _computed_lookup(self, rel, call):
-        """True for ``table(<non-literal>)``, ``Table(<non-literal>, ...)`` and ``getattr(<scanned module>, <non-literal>)``."""
+        """The construct kind of a table constructor (``_table_callee``) with a non-literal first argument, ``computed-table``, or of ``getattr(<scanned module>, <non-literal>)``, ``module-getattr``; None otherwise."""
         func, args = call.func, call.args
-        if _final_name(func) in ("table", "Table"):
-            return bool(args) and _str_const(args[0]) is None
+        if self._table_callee(rel, func) in ("sqlalchemy", "unknown"):
+            return "computed-table" if args and _str_const(args[0]) is None else None
         if not (isinstance(func, ast.Name) and func.id == "getattr" and len(args) >= 2 and isinstance(args[0], ast.Name)):
-            return False
+            return None
         ref = self.walker.indexes[rel].imports.get(args[0].id)
         if ref is None or _str_const(args[1]) is not None:
-            return False
+            return None
         module = ref.module if ref.name is None else f"{ref.module}.{ref.name}".lstrip(".")
-        return module in self.modules
+        return "module-getattr" if module in self.modules else None
 
     def signals(self):
-        """One signal per target nothing names, at its definition; none when the run is void."""
-        if self.void:
-            return []
+        """One signal per target nothing names, at its definition. A void run gives each such target one non-certifying signal per construct instead."""
+        sites = {}
+        for rel, node, kind in self.void:
+            sites.setdefault((rel, node.lineno, kind), node)
         out = []
         for table, symbol, node in self.targets:
             named = self.idents[symbol] | self.words[symbol.lower()] | self.words[table[2].lower()]
-            if not named - {node}:
+            if named - {node}:
+                continue
+            if not sites:
                 out.append(_table_signal(table, "unreferenced", loc(table[0], node)))
+            for key in sorted(sites):
+                assertion = {"voidCategory": "unreferenced", "construct": key[2]}
+                out.append(_table_signal(table, assertion, loc(key[0], sites[key]), "code-negative-closed-world"))
         return out
