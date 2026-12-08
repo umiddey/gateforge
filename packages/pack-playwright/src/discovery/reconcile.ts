@@ -93,6 +93,8 @@ export interface NativeListResult {
   detail: string;
   /** Enumerated instances (empty when unavailable). */
   instances: NativeInstance[];
+  /** Why the list failed (set only with `unavailable`): the runner's first error line, or its exit code when it printed none. */
+  failure?: string;
   /** Reporter errors from the JSON document (data, not a throw). */
   errors: string[];
   /**
@@ -749,6 +751,24 @@ export async function listNativePlaywrightTests(options: {
     options.wiredEnv === undefined
       ? 'isolated temporary GATEFORGE_STATE_DIR'
       : 'allowlisted wired runner variables';
+  if (outcome.code !== 0) {
+    // A spec that cannot load aborts the whole list (exit 1, zero tests),
+    // and any other non-zero exit is a broken inventory: refused here,
+    // never reported as a silent empty set. `failure` carries the raw
+    // first error line, before the mapping above diagnoses it.
+    const firstLine = document.errors?.[0]?.message?.split('\n', 1)[0]?.trim() ?? '';
+    const failure =
+      firstLine.length > 0
+        ? firstLine
+        : `playwright test --list exited ${String(outcome.code)} with no error text`;
+    return {
+      status: 'unavailable',
+      detail: `native playwright --list over '${configPath}' exited ${String(outcome.code)}: ${failure}`,
+      instances,
+      errors,
+      failure,
+    };
+  }
   return {
     status: 'discovered',
     detail:

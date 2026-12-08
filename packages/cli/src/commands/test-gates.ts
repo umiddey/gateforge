@@ -2943,6 +2943,7 @@ async function runSupervisedTestGatesInner(
   let catalog: TestCatalog | null = null;
   let nativeClaims: Claim[] = [];
   let nativeErrors: string[] = [];
+  let nativeListFailure: string | null = null;
   let nativeInstances: NativeInstance[] = [];
   // The project dependency graph the enumeration captured from the
   // RUNNER's resolved config (`setup` depends on nothing, the projects
@@ -2990,6 +2991,7 @@ async function runSupervisedTestGatesInner(
     catalog = discovered.catalog;
     nativeClaims = discovered.nativeClaims;
     nativeErrors = discovered.nativeErrors;
+    nativeListFailure = discovered.nativeListFailure;
     nativeInstances = discovered.nativeInstances;
     projectDependencies = discovered.projectDependencies ?? {};
     projectStorageStates = discovered.projectStorageStates ?? {};
@@ -3005,6 +3007,11 @@ async function runSupervisedTestGatesInner(
     }
   } catch (error) {
     discoveryError = error instanceof TestDiscoveryError ? error.message : (error as Error).message;
+  }
+  if (nativeListFailure !== null) {
+    throw new UsageError(
+      `test-gates: playwright test --list failed: ${nativeListFailure}; no tests were executed`,
+    );
   }
   // A declared state is honored as DATA, and only when it names a file
   // inside the candidate. A relative declaration is resolved from the
@@ -4466,7 +4473,6 @@ async function runSupervisedTestGatesInner(
         ...(pageObservation === null ? {} : { pageObservation }),
       });
     }
-    const enumeration = await listNativePlaywrightTests({ cwd: io.cwd });
     // A named run registers the NAMED tests, for the same reason it
     // executes them: the witness binds and the trace groups exactly the
     // tests the report will speak about.
@@ -4478,12 +4484,12 @@ async function runSupervisedTestGatesInner(
     // session — the same completeness machinery blocks it downstream.)
     const registeredInstances =
       options.scope === 'changed' || selection.mode === 'named-selection'
-        ? enumeration.instances.filter((instance) =>
+        ? nativeInstances.filter((instance) =>
             plannedIdentities.has(
               `${instance.project ?? ''}\u0000${instance.file}\u0000${instance.titlePath.join('>')}`,
             ),
           )
-        : enumeration.instances;
+        : nativeInstances;
     return supervisor.registerExpectedSet({
       tests: registeredInstances.map((instance) => ({
         testId: instance.frameworkId,
@@ -4786,6 +4792,11 @@ async function runSupervisedTestGatesInner(
         cwd: io.cwd,
         wiredEnv: suiteEnv,
       });
+      if (wiredNative.failure !== undefined) {
+        throw new UsageError(
+          `test-gates: playwright test --list failed under the wired env: ${wiredNative.failure}; no tests were executed`,
+        );
+      }
       const registrationDiff = diffNativePlaywrightTests(nativeInstances, wiredNative.instances);
       if (registrationDiff.scrubbedOnly.length > 0 || registrationDiff.wiredOnly.length > 0) {
         const details = [

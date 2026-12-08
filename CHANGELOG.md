@@ -21,6 +21,11 @@
   runs stay byte-identical to 0.25.x (neither field is written). A
   schedule that fails against the planned rows stops the witness and
   exits non-zero instead of hanging.
+- **Fixed: a Playwright list that fails now stops `test-gates` with the
+  list's error.** `playwright test --list` exiting non-zero (for example
+  a spec that throws at load) used to register an empty expected set, so
+  every test failed as infra. The run now exits 2 before any test runs,
+  naming the first error line.
 
 ## 0.25.1
 

@@ -1190,6 +1190,9 @@ async function playwrightProjectNaming(
   }
   const configPath = findPlaywrightConfig(cwd);
   const configLabel = configPath ?? '(unknown playwright config)';
+  if (nativeList.failure !== undefined) {
+    return { status: 'warn', detail: `playwright --list failed: ${nativeList.failure}` };
+  }
   if (nativeList.status === 'unavailable') {
     return {
       status: 'ok',
