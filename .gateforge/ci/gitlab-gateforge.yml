@@ -12,7 +12,7 @@ gateforge:e2e-gate:
   stage: test
   image: node:22
   variables:
-    GATEFORGE_VERSION: "0.25.1"
+    GATEFORGE_VERSION: "0.26.0"
     GATEFORGE_CI_NESTED_PACKAGE_DIRS: ""
   script:
     - |
