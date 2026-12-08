@@ -26,6 +26,11 @@
   a spec that throws at load) used to register an empty expected set, so
   every test failed as infra. The run now exits 2 before any test runs,
   naming the first error line.
+- **Fixed: in a multi-worker run, a test can no longer take another
+  test's witness session.** The witness hands each session's credential
+  out once: a second `sessions/resolve` for an open session is refused
+  with 409 and seals that session `credential-contested`, which blocks
+  the run.
 
 ## 0.25.1
 

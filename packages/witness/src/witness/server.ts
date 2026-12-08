@@ -18,8 +18,8 @@
  * | `POST /witness/pre-observation`   | run token + OPEN session credential     |
  * | `POST /witness/persistence`       | run token + OPEN session credential     |
  * | `POST /witness/http-observation`  | run token + OPEN session credential     |
- * | `POST /sessions/resolve`          | run token (worker proves its identity;  |
- * |                                   | answers only OPEN supervisor sessions)  |
+ * | `POST /sessions/resolve`          | run token (answers an OPEN session's    |
+ * |                                   | credential ONCE; a 2nd claim seals it)  |
  * | `POST /sessions/intervals/*`      | run token + OPEN session credential     |
  * | `POST /browser/surface`           | run token + OPEN session credential     |
  * | `POST /browser/action`            | run token + OPEN session credential     |
@@ -66,7 +66,8 @@
  *   authority supervision grades completeness from.
  * - `POST /sessions/resolve` — the worker-side fixture proves WHICH open
  *   session it runs under by the exact (workerIndex, testId) pair; only
- *   an open session answers, with the session credential.
+ *   an open session answers, and its credential goes out ONCE: a second
+ *   claim seals the session `credential-contested` and is refused 409.
  * - `POST /sessions/identity` — SESSION-AUTHENTICATED: the running
  *   test registers the login of the tenant it just created, for ITSELF
  *   and only while its own session is OPEN (`{sessionId, sessionToken,
@@ -4187,6 +4188,7 @@ async function handleSessionOpen(
     testId,
     workerIndex,
     status: 'open',
+    resolved: false,
     snapshotReady,
     openedTick: (state.tick += 1),
     sealedTick: null,
@@ -4393,29 +4395,43 @@ async function handleSessionClose(
   }
 
   if (session.status === 'open') {
-    session.status = 'sealed';
-    session.sealedTick = (state.tick += 1);
-    session.outcome = typeof outcome === 'string' ? outcome : null;
-    sealPageObservationRecords(state, sessionId, session.outcome);
-    issueSessionExchangesRecord(state, session);
-    state.workerSessions.delete(session.workerIndex);
-    // Observe snapshots die with the session: finalize runs BEFORE seal
-    // (the drain finalizes a passed test, then seals), so anything left
-    // here belongs to a test that never finalized — unsealed evidence
-    // must not linger for a later call to consume.
-    state.observeSnapshots.delete(sessionId);
-    // The registered identity dies with the session: a later read has no
-    // credential of this session's to inherit, ever.
-    state.sessionIdentities.delete(session.sessionId);
-    state.sessionPageOrigins.delete(session.sessionId);
-    // The dedicated channel dies with the session: nothing can observe
-    // (or submit) through it afterwards. The engine browser context dies
-    // too — a sealed session's pages are never driven again.
-    await stopSessionProxy(session);
-    await stopPageObserver(state, sessionId);
-    await state.engineBrowser?.closeSession(session.sessionId);
+    await sealOpenSession(state, session, typeof outcome === 'string' ? outcome : null);
   }
   sendJson(res, 200, { sealed: true as const });
+}
+
+/**
+ * Seals an OPEN session with its outcome (plan P3c item 2). Close and
+ * resolve share these steps, so the seal cannot drift between the two
+ * paths. Stopping the session proxy here means every seal (including
+ * `credential-contested`) shuts its listeners.
+ */
+async function sealOpenSession(
+  state: WitnessState,
+  session: TestSession,
+  outcome: string | null,
+): Promise<void> {
+  session.status = 'sealed';
+  session.sealedTick = (state.tick += 1);
+  session.outcome = outcome;
+  sealPageObservationRecords(state, session.sessionId, session.outcome);
+  issueSessionExchangesRecord(state, session);
+  state.workerSessions.delete(session.workerIndex);
+  // Observe snapshots die with the session: finalize runs BEFORE seal
+  // (the drain finalizes a passed test, then seals), so anything left
+  // here belongs to a test that never finalized — unsealed evidence
+  // must not linger for a later call to consume.
+  state.observeSnapshots.delete(session.sessionId);
+  // The registered identity dies with the session: a later read has no
+  // credential of this session's to inherit, ever.
+  state.sessionIdentities.delete(session.sessionId);
+  state.sessionPageOrigins.delete(session.sessionId);
+  // The dedicated channel dies with the session: nothing can observe
+  // (or submit) through it afterwards. The engine browser context dies
+  // too — a sealed session's pages are never driven again.
+  await stopSessionProxy(session);
+  await stopPageObserver(state, session.sessionId);
+  await state.engineBrowser?.closeSession(session.sessionId);
 }
 
 /**
@@ -4656,7 +4672,9 @@ async function handleSessionRelease(
  * (workerIndex, testId) pair. Only an open session answers — a sealed
  * or never-opened session 404s — so the fixture can never obtain a
  * credential for a session the supervisor did not open for exactly this
- * test instance.
+ * test instance. The credential goes out ONCE (plan P3c): a second
+ * resolve for the same open session is a second claim on it, so the
+ * session seals `credential-contested` and that claim is refused 409.
  */
 async function handleSessionResolve(
   state: WitnessState,
@@ -4693,6 +4711,14 @@ async function handleSessionResolve(
     });
     return;
   }
+  if (session.resolved) {
+    await sealOpenSession(state, session, 'credential-contested');
+    throw new HttpError(
+      409,
+      `session for (workerIndex ${String(workerIndex)}, testId '${testId}') already handed out its credential; sealed credential-contested`,
+    );
+  }
+  session.resolved = true;
   sendJson(res, 200, sessionView(state, session));
 }
 

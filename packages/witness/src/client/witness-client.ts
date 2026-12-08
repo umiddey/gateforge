@@ -53,6 +53,15 @@ export class WitnessRequestError extends Error {
 }
 
 /**
+ * Session credentials this process already resolved (plan P3c item 5),
+ * keyed by witness url, workerIndex and testId. The witness hands each
+ * credential out ONCE, so a second resolve for the same test (a fixture
+ * asking again) is answered from here and never reaches the witness
+ * again. Only 200 answers are kept: a 404 is not a credential.
+ */
+const resolvedSessionCache = new Map<string, SessionResolveResponse>();
+
+/**
  * Appends persistence adapter wall time to the run diagnostics.
  *
  * Args:
@@ -163,8 +172,13 @@ export class WitnessClient {
    *   witness answers 404 (not yet opened, or sealed).
    */
   async resolveSession(request: SessionResolveRequest): Promise<SessionResolveResponse | null> {
+    const key = `${this.url}\u0000${String(request.workerIndex)}\u0000${request.testId}`;
+    const cached = resolvedSessionCache.get(key);
+    if (cached !== undefined) return cached;
     try {
-      return await this.request<SessionResolveResponse>('/sessions/resolve', request);
+      const response = await this.request<SessionResolveResponse>('/sessions/resolve', request);
+      resolvedSessionCache.set(key, response);
+      return response;
     } catch (error) {
       if (error instanceof WitnessRequestError && error.status === 404) return null;
       throw error;

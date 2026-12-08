@@ -87,19 +87,18 @@ const EMPTY_DETECTOR = `export default {
 };
 `;
 
-function setupMultiWorkerRepo(repo: TempRepo, timingLogPath: string, runtimeWorkersCap: number): void {
-  repo.commitFiles(
-    {
-      '.gitignore': 'node_modules\n.gateforge/test-gates/\n',
-      'package.json': JSON.stringify({ name: 'mw-fixture', private: true, type: 'module' }, null, 2),
-      'src/accounts.js': 'export const ok = true;\n',
-      '.gateforge/fixture-detector.mjs': EMPTY_DETECTOR,
-      '.gateforge/policies.yml': POLICIES_YML,
-      '.gateforge/classification-policy.yml': CLASSIFICATION_POLICY_YML,
-      '.gateforge/baselines/obligations.json': JSON.stringify({ schemaVersion: 1, fingerprints: [] }, null, 2),
-      '.gateforge/runtime.yml': `schemaVersion: 1\nworkers: ${String(runtimeWorkersCap)}\n`,
-      '.gateforge.yml': `${GATEFORGE_YML}runtime: .gateforge/runtime.yml\n`,
-      'playwright.config.mjs': `import { defineConfig } from '@playwright/test';
+function baseFixtureFiles(runtimeWorkersCap: number): Record<string, string> {
+  return {
+    '.gitignore': 'node_modules\n.gateforge/test-gates/\n',
+    'package.json': JSON.stringify({ name: 'mw-fixture', private: true, type: 'module' }, null, 2),
+    'src/accounts.js': 'export const ok = true;\n',
+    '.gateforge/fixture-detector.mjs': EMPTY_DETECTOR,
+    '.gateforge/policies.yml': POLICIES_YML,
+    '.gateforge/classification-policy.yml': CLASSIFICATION_POLICY_YML,
+    '.gateforge/baselines/obligations.json': JSON.stringify({ schemaVersion: 1, fingerprints: [] }, null, 2),
+    '.gateforge/runtime.yml': `schemaVersion: 1\nworkers: ${String(runtimeWorkersCap)}\n`,
+    '.gateforge.yml': `${GATEFORGE_YML}runtime: .gateforge/runtime.yml\n`,
+    'playwright.config.mjs': `import { defineConfig } from '@playwright/test';
 export default defineConfig({
   testDir: 'specs',
   fullyParallel: false,
@@ -111,6 +110,21 @@ export default defineConfig({
   timeout: 60_000,
 });
 `,
+  };
+}
+
+function linkNodeModules(repo: TempRepo): void {
+  symlinkSync(
+    process.env['GATEFORGE_PHYSICAL_NODE_MODULES'] ?? join(ROOT, 'node_modules'),
+    join(repo.root, 'node_modules'),
+    'dir',
+  );
+}
+
+function setupMultiWorkerRepo(repo: TempRepo, timingLogPath: string, runtimeWorkersCap: number): void {
+  repo.commitFiles(
+    {
+      ...baseFixtureFiles(runtimeWorkersCap),
       'specs/w0_g0_a.spec.ts': timingSpec('w0_g0_a', 150, timingLogPath),
       'specs/w0_g0_b.spec.ts': timingSpec('w0_g0_b', 150, timingLogPath),
       'specs/w0_g1.spec.ts': timingSpec('w0_g1', 350, timingLogPath),
@@ -118,11 +132,55 @@ export default defineConfig({
     },
     'initial multi-worker fixture',
   );
-  symlinkSync(
-    process.env['GATEFORGE_PHYSICAL_NODE_MODULES'] ?? join(ROOT, 'node_modules'),
-    join(repo.root, 'node_modules'),
-    'dir',
+  linkNodeModules(repo);
+}
+
+// The auto `browserPages` fixture resolves this session before the body runs,
+// so the victim is the first claimant; it holds the session until the thief reports.
+function victimSpec(handoffPath: string, resultPath: string): string {
+  return `import { test } from '@gate-forge/pack-playwright/fixture';
+import { existsSync, writeFileSync } from 'node:fs';
+test('victim', async ({}, testInfo) => {
+  writeFileSync(${JSON.stringify(handoffPath)}, JSON.stringify({ testId: testInfo.testId, workerIndex: testInfo.workerIndex }));
+  for (let i = 0; i < 400 && !existsSync(${JSON.stringify(resultPath)}); i += 1) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+});
+`;
+}
+
+// The two specs run in separate Playwright worker processes sharing only the
+// filesystem, so no fake clock spans them: the thief polls the handoff file
+// (bounded) until the victim writes it.
+function thiefSpec(handoffPath: string, resultPath: string): string {
+  return `import { test } from '@gate-forge/pack-playwright/fixture';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+test('thief', async () => {
+  for (let i = 0; i < 400 && !existsSync(${JSON.stringify(handoffPath)}); i += 1) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const handoff = JSON.parse(readFileSync(${JSON.stringify(handoffPath)}, 'utf8'));
+  const response = await fetch(process.env.GATEFORGE_WITNESS_URL + '/sessions/resolve', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-gateforge-run': process.env.GATEFORGE_RUN_TOKEN ?? '' },
+    body: JSON.stringify(handoff),
+  });
+  const body = await response.json().catch(() => null);
+  writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({ status: response.status, hasToken: typeof body?.sessionToken === 'string' }));
+});
+`;
+}
+
+function setupThiefRepo(repo: TempRepo, handoffPath: string, resultPath: string): void {
+  repo.commitFiles(
+    {
+      ...baseFixtureFiles(2),
+      'specs/victim.spec.ts': victimSpec(handoffPath, resultPath),
+      'specs/thief.spec.ts': thiefSpec(handoffPath, resultPath),
+    },
+    'victim and thief fixture',
   );
+  linkNodeModules(repo);
 }
 
 describe('sealed multi-worker test-gates e2e (P2)', () => {
@@ -161,6 +219,47 @@ describe('sealed multi-worker test-gates e2e (P2)', () => {
 
         const check = await runCli(repo.root, ['check', '--require-e2e', '--format', 'json'], env);
         expect(check.code, `check stderr: ${check.stderr}`).toBe(0);
+      });
+    } finally {
+      await proxy.stop();
+      app.stop();
+    }
+  }, 120_000);
+
+  it('refuses a thief who claims a victim session second: the thief gets 409 and the run is incomplete', async () => {
+    const app = await startApp();
+    const proxy = await startAttestationProxy(app.url, FINGERPRINT);
+    try {
+      await withTempRepo({ prefix: 'gf-mw-e2e-thief-' }, async (repo) => {
+        const handoffDir = mkdtempSync(join(tmpdir(), 'gf-mw-thief-'));
+        TEMP_DIRS.push(handoffDir);
+        const handoffPath = join(handoffDir, 'handoff.json');
+        const resultPath = join(handoffDir, 'thief-result.json');
+        setupThiefRepo(repo, handoffPath, resultPath);
+
+        const operator = operatorEnvironment();
+        const policyDigest = trustedPolicyDigestForConfig(repo.root, loadConfigAt(repo.root));
+        const env: NodeJS.ProcessEnv = {
+          ...operator.env,
+          GATEFORGE_APP_BASE_URL: proxy.url,
+          GATEFORGE_TARGET_BASE_URL: proxy.url,
+          GATEFORGE_TARGET_FINGERPRINT: FINGERPRINT,
+          GATEFORGE_APPROVED_POLICY_DIGEST: policyDigest,
+          [VERIFIER_KEY_FILE_ENV]: operator.keyFile,
+        };
+
+        const run = await runCli(repo.root, ['test-gates', '--changed', '--workers', '2', '--format', 'json'], env);
+        const thief = JSON.parse(readFileSync(resultPath, 'utf8')) as { status: number; hasToken: boolean };
+        expect(thief.status, `run stderr: ${run.stderr}`).toBe(409);
+        expect(thief.hasToken).toBe(false);
+
+        expect(run.code).not.toBe(0);
+        const executionResultPath = join(repo.root, STATE_DIR, 'execution-result.json');
+        const execResult = JSON.parse(readFileSync(executionResultPath, 'utf8')) as { complete: boolean };
+        expect(execResult.complete).toBe(false);
+        const report = run.stdout + run.stderr + readFileSync(executionResultPath, 'utf8');
+        expect(report).toContain('RUN_INCOMPLETE');
+        expect(report).toContain('credential-contested');
       });
     } finally {
       await proxy.stop();

@@ -135,6 +135,14 @@ function sessionOf(body: unknown): { sessionId: string; sessionToken: string } {
   return { sessionId: candidate['sessionId'], sessionToken: candidate['sessionToken'] };
 }
 
+/** Narrows a session-view body to the proxy URL the test must not reach after a refusal. */
+function proxyUrlOf(body: unknown): string {
+  if (typeof body === 'object' && body !== null && 'proxyUrl' in body && typeof body.proxyUrl === 'string') {
+    return body.proxyUrl;
+  }
+  throw new Error(`no proxyUrl in answer: ${JSON.stringify(body)}`);
+}
+
 /** Narrows an execution-trace body to its per-session id lists. */
 function traceSessionIds(body: unknown): string[][] {
   if (typeof body !== 'object' || body === null || !('tests' in body)) {
@@ -186,11 +194,11 @@ async function openSession(witness: WitnessHandle, body: Record<string, unknown>
   });
 }
 
-async function resolveSession(witness: WitnessHandle, testId: string): Promise<Response> {
+async function resolveSession(witness: WitnessHandle, testId: string, workerIndex = 0): Promise<Response> {
   return fetch(`${witness.url}/sessions/resolve`, {
     method: 'POST',
     headers: supervisorHeaders(),
-    body: JSON.stringify({ testId, workerIndex: 0 }),
+    body: JSON.stringify({ testId, workerIndex }),
   });
 }
 
@@ -368,5 +376,70 @@ describe('session open registers at once but resolves only when ready (plan P4 r
     const opened = await openPromise;
     expect(opened.status).toBe(200);
     expect(sessionOf(await opened.json()).sessionId).toBe(pendingId);
+  });
+
+  it('hands a session credential out once: a second resolve is refused, seals the session, and leaves its proxy shut', async () => {
+    const target = await startFingerprintTarget();
+    TARGETS.push(target);
+    const witness = await startWitness({
+      runId: RUN_ID,
+      token: RUN_BEARER,
+      verifierKey: VERIFIER_KEY,
+      proxyTarget: target.url,
+    });
+    WITNESSES.push(witness);
+    const opened = await openSession(witness, { testId: 'resolve-once', workerIndex: 0 });
+    expect(opened.status).toBe(200);
+    const session = sessionOf(await opened.json());
+    const first = await resolveSession(witness, 'resolve-once');
+    expect(first.status).toBe(200);
+    const proxyUrl = proxyUrlOf(await first.json());
+    // A second resolve (the thief's, after the victim's): the credential was
+    // already handed out, so the witness refuses it and seals the session.
+    const second = await resolveSession(witness, 'resolve-once');
+    expect(second.status).toBe(409);
+    // The contested session's proxy is closed: a request through it fails at
+    // the socket and never reaches the target.
+    await expect(fetch(`${proxyUrl}/refused`)).rejects.toThrow();
+    const close = await fetch(`${witness.url}/sessions/close`, {
+      method: 'POST',
+      headers: supervisorHeaders(),
+      body: JSON.stringify({ sessionId: session.sessionId, outcome: 'passed' }),
+    });
+    expect(close.status).toBe(200);
+    const trace = await fetch(`${witness.url}/runs/execution-trace`, { headers: supervisorHeaders() });
+    expect(trace.status).toBe(200);
+    expect(JSON.stringify(await trace.json())).toContain('credential-contested');
+  });
+
+  it('hands a session credential out once when a thief claims first: the victim second claim is refused and seals', async () => {
+    const target = await startFingerprintTarget();
+    TARGETS.push(target);
+    const witness = await startWitness({
+      runId: RUN_ID,
+      token: RUN_BEARER,
+      verifierKey: VERIFIER_KEY,
+      proxyTarget: target.url,
+    });
+    WITNESSES.push(witness);
+    const opened = await openSession(witness, { testId: 'victim-test', workerIndex: 1 });
+    expect(opened.status).toBe(200);
+    const session = sessionOf(await opened.json());
+    // Another test on worker 0 claims worker 1's pair first: it gets the credential.
+    const thief = await resolveSession(witness, 'victim-test', 1);
+    expect(thief.status).toBe(200);
+    const proxyUrl = proxyUrlOf(await thief.json());
+    // The victim's own resolve is the second claim: refused, and the session seals.
+    const victim = await resolveSession(witness, 'victim-test', 1);
+    expect(victim.status).toBe(409);
+    await expect(fetch(`${proxyUrl}/refused`)).rejects.toThrow();
+    const close = await fetch(`${witness.url}/sessions/close`, {
+      method: 'POST',
+      headers: supervisorHeaders(),
+      body: JSON.stringify({ sessionId: session.sessionId, outcome: 'passed' }),
+    });
+    expect(close.status).toBe(200);
+    const trace = await fetch(`${witness.url}/runs/execution-trace`, { headers: supervisorHeaders() });
+    expect(JSON.stringify(await trace.json())).toContain('credential-contested');
   });
 });

@@ -33,8 +33,12 @@
  * - reporter: the engine's own reporter entry forced by absolute path
  *   with run-state paths as CONSTRUCTOR OPTIONS (never env — worker
  *   processes must not learn the spool/outcomes locations);
- * - workers: 1, fullyParallel: false (serial — one open session at a
- *   time, so a worker can never reach another test's open session);
+ * - workers: 1 unless the `runtime.yml` cap allows more (`--workers N`; the
+ *   cap is a load limit read from the PR tree, not a trust boundary),
+ *   fullyParallel: false. A test never keeps another test's session
+ *   credential: the witness hands each session's credential out once, and
+ *   a second resolve seals that session `credential-contested`, which
+ *   blocks the run;
  * - retries: 0, forbidOnly: true (required retries are zero; `.only`
  *   in a required run is a runner-level error);
  * - no globalSetup/globalTeardown, no webServer, no consumer reporters.

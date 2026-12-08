@@ -490,6 +490,13 @@ export interface TestSession {
   /** The worker the session is bound to (one OPEN session per worker). */
   workerIndex: number;
   /**
+   * Whether the session credential has been handed out (plan P3c). The
+   * first `sessions/resolve` for an open session answers the credential
+   * and sets this; any later resolve is a second claim on the same
+   * session, which seals it `credential-contested`.
+   */
+  resolved: boolean;
+  /**
    * `open` accepts submissions; `sealed` and `outcome-pending` reject
    * everything (fail closed). `outcome-pending` is a RELEASED session:
    * the worker's own lifecycle end unbound its worker slot (so the
