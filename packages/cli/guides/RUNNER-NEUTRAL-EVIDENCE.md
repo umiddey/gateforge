@@ -5,7 +5,10 @@ sends the traffic, so the only runner-specific work is three jobs:
 
 1. **List** the tests before the run (the expected set is fixed first).
 2. **Tag** every request with the test identity (a per-test session proxy
-   origin, or a signed session header).
+   origin, or a signed session header). Requests to the session proxy
+   also carry that session's credential in `x-gateforge-session-token`
+   — the proxy refuses any request without it and seals the session
+   `credential-contested`.
 3. **Read results** from a structured report (native JSON or JUnit XML) —
    never from terminal colors.
 

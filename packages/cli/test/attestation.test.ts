@@ -24,7 +24,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { verifyAttestationMac, withTempRepo, type TempRepo } from '@gate-forge/core';
 import { startWitness } from '../../pack-playwright/src/witness/server.js';
-import { beginTestInterval, endTestInterval, openTestSession, type TestSession } from './witness-sessions.js';
+import { beginTestInterval, endTestInterval, openTestSession } from './witness-sessions.js';
+import { RUN_HEADER, VERIFIER_HEADER } from '../../pack-playwright/src/constants.js';
+import { SESSION_PROXY_TOKEN_HEADER } from '../../witness/src/constants.js';
 import { configYml, currentInputDigest, runCli, writeV2Manifest } from './helpers.js';
 import { mintCompleteRunReceipt } from './gate-receipts.js';
 
@@ -202,7 +204,10 @@ async function observeAndAnchor(
   const session = await openTestSession(witnessUrl, token, VERIFIER_KEY, TEST_ID);
   if (session.proxyUrl === null) throw new Error('session proxy did not start');
   const intervalId = await beginTestInterval(witnessUrl, token, session, 'read');
-  const upstream = await fetch(`${session.proxyUrl}${HEALTH_PATH}`, { method: 'GET' });
+  const upstream = await fetch(`${session.proxyUrl}${HEALTH_PATH}`, {
+    method: 'GET',
+    headers: { [SESSION_PROXY_TOKEN_HEADER]: session.sessionToken },
+  });
   expect(upstream.status).toBe(200);
   const headers = { 'x-gateforge-run': token, 'content-type': 'application/json' };
   const consumed = await fetch(`${witnessUrl}/witness/http-observation`, {
@@ -690,6 +695,67 @@ describe('attestation matrix: key, format, and identity rows (real CLI)', () => 
       }
     });
   });
+
+  it('a session proxy refuses a request without its session token and seals the session credential-contested', async () => {
+    await withTempRepo({}, async (repo) => {
+      installPingRepo(repo);
+      repo.stage();
+      repo.commit('ping fixture');
+      const digest = await currentInputDigest(repo);
+      // A real target records what reaches it: a refused request must never arrive.
+      const hits: Array<{ path: string; carriesToken: boolean }> = [];
+      const target: Server = createServer((req, res) => {
+        const carriesToken = SESSION_PROXY_TOKEN_HEADER in req.headers;
+        hits.push({ path: req.url ?? '/', carriesToken });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok' }));
+      });
+      await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', () => resolve()));
+      const address = target.address();
+      if (address === null || typeof address === 'string') throw new Error('no target port');
+      const witness = await startWitness({
+        runId: RUN_ID,
+        token: TOKEN,
+        verifierKey: VERIFIER_KEY,
+        proxyTarget: `http://127.0.0.1:${address.port}`,
+      });
+      try {
+        expect((await awaitBind(witness.url, digest)).status).toBe(200);
+        // The session's own token gets through, and the token never reaches the app.
+        const granted = await openTestSession(witness.url, TOKEN, VERIFIER_KEY, 'token-granted', 0);
+        if (granted.proxyUrl === null) throw new Error('session proxy did not start');
+        const ok = await fetch(`${granted.proxyUrl}${HEALTH_PATH}`, {
+          headers: { [SESSION_PROXY_TOKEN_HEADER]: granted.sessionToken },
+        });
+        expect(ok.status).toBe(200);
+        expect(hits).toEqual([{ path: HEALTH_PATH, carriesToken: false }]);
+        // No token, then a wrong token: both refused, and neither reaches the app.
+        const missing = await openTestSession(witness.url, TOKEN, VERIFIER_KEY, 'token-missing', 1);
+        if (missing.proxyUrl === null) throw new Error('session proxy did not start');
+        expect((await fetch(`${missing.proxyUrl}${HEALTH_PATH}`)).status).toBe(403);
+        const wrong = await openTestSession(witness.url, TOKEN, VERIFIER_KEY, 'token-wrong', 2);
+        if (wrong.proxyUrl === null) throw new Error('session proxy did not start');
+        const wrongRes = await fetch(`${wrong.proxyUrl}${HEALTH_PATH}`, {
+          headers: { [SESSION_PROXY_TOKEN_HEADER]: 'not-the-token' },
+        });
+        expect(wrongRes.status).toBe(403);
+        expect(hits).toHaveLength(1);
+        // Both refused sessions are sealed credential-contested in the trace.
+        const trace = await fetch(`${witness.url}/runs/execution-trace`, {
+          headers: { [RUN_HEADER]: TOKEN, [VERIFIER_HEADER]: VERIFIER_KEY },
+        });
+        const traced = (await trace.json()) as {
+          tests: Array<{ sessions: Array<{ sessionId: string; outcome: string | null }> }>;
+        };
+        const sessions = traced.tests.flatMap((entry) => entry.sessions);
+        expect(sessions.find((s) => s.sessionId === missing.sessionId)?.outcome).toBe('credential-contested');
+        expect(sessions.find((s) => s.sessionId === wrong.sessionId)?.outcome).toBe('credential-contested');
+      } finally {
+        await witness.stop();
+        target.close();
+      }
+    });
+  });
 });
 
 describe('attestation matrix: full test-gates path (real CLI child + real witness)', () => {
@@ -738,7 +804,9 @@ const intervalRes = await fetch(witnessUrl + '/sessions/intervals/open', {
 });
 if (!intervalRes.ok) throw new Error('interval open failed');
 const intervalId = (await intervalRes.json()).intervalId;
-const traffic = await fetch(session.proxyUrl + ${JSON.stringify(HEALTH_PATH)});
+const traffic = await fetch(session.proxyUrl + ${JSON.stringify(HEALTH_PATH)}, {
+  headers: { 'x-gateforge-session-token': session.sessionToken },
+});
 if (!traffic.ok) throw new Error('proxy traffic failed');
 const headers = { 'x-gateforge-run': token, 'content-type': 'application/json' };
 const consumed = await fetch(witnessUrl + '/witness/http-observation', {

@@ -2774,6 +2774,18 @@ async function runSupervisedTestGatesInner(
   // RunnerAdapter contract behind the SAME witness session, run token,
   // supervision, receipts, and strictness machinery.
   const runnerName = config.runner;
+  // `--workers > 1` and `--schedule` shape the PLAYWRIGHT execution only:
+  // the worker count reaches the Playwright adapter alone and the
+  // wave/group split is built from the Playwright planned rows, while
+  // every runner would still seal `workers` / `scheduleDigest` — a value
+  // for a run that never used it. Refused for any other runner, before
+  // the witness spawn, so nothing seals what it did not do.
+  if (runnerName !== 'playwright' && (workers > 1 || parsedSchedule !== null)) {
+    const refused = workers > 1 ? `--workers ${String(workers)}` : '--schedule';
+    throw new UsageError(
+      `test-gates: ${refused} applies only to runner playwright (configured runner: ${runnerName})`,
+    );
+  }
   const vitestEnumerationTimeoutMs =
     config.witness.enumerationTimeoutSeconds !== undefined
       ? config.witness.enumerationTimeoutSeconds * 1000

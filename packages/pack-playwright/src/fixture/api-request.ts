@@ -5,6 +5,7 @@
  * those contexts internally to forward genuine browser traffic.
  */
 import type { APIRequestContext, APIResponse } from 'playwright';
+import { SESSION_PROXY_TOKEN_HEADER } from '../constants.js';
 
 type FetchOptions = NonNullable<Parameters<APIRequestContext['fetch']>[1]>;
 
@@ -12,8 +13,12 @@ export interface WrapRequestContextOptions {
   baseURL?: string;
   appBaseURL?: string;
   maxRedirects?: number;
-  /** Null means no current test owns the call (module/worker setup). */
-  sessionProxyUrl: () => Promise<string | null>;
+  /**
+   * Null means no current test owns the call (module/worker setup). The
+   * credential is the session's own: the proxy refuses a request whose
+   * session token is missing or wrong.
+   */
+  sessionProxy: () => Promise<{ proxyUrl: string; sessionToken: string } | null>;
 }
 
 /** Rehosts only app-origin calls, preserving Playwright's response objects. */
@@ -40,9 +45,9 @@ export function wrapRequestContext(
       return underlying.fetch(target, callOptions);
     }
     if (!isApp(url)) return underlying.fetch(target, callOptions);
-    const proxyUrl = await options.sessionProxyUrl();
-    if (proxyUrl === null) return underlying.fetch(target, callOptions);
-    const proxy = new URL(proxyUrl);
+    const credential = await options.sessionProxy();
+    if (credential === null) return underlying.fetch(target, callOptions);
+    const proxy = new URL(credential.proxyUrl);
     let requestOptions: FetchOptions = { ...callOptions };
     if (typeof target !== 'string') {
       requestOptions.method ??= target.method();
@@ -64,11 +69,13 @@ export function wrapRequestContext(
       const headers = { ...requestOptions.headers };
       if (routed) {
         for (const name of Object.keys(headers)) {
-          if (name.toLowerCase() === 'x-gateforge-initiator') delete headers[name];
+          const lower = name.toLowerCase();
+          if (lower === 'x-gateforge-initiator' || lower === SESSION_PROXY_TOKEN_HEADER) delete headers[name];
         }
         destination.protocol = proxy.protocol;
         destination.host = proxy.host;
         headers['x-gateforge-initiator'] = 'test-code';
+        headers[SESSION_PROXY_TOKEN_HEADER] = credential.sessionToken;
       }
       const response = await underlying.fetch(destination.href, {
         ...requestOptions, headers, maxRedirects: 0,

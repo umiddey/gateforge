@@ -26,7 +26,7 @@ import type { APIRequestContext, Browser, BrowserContext, CDPSession, Route } fr
 
 import { expect, test as base } from './consumer-runner.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ENV_WITNESS_URL } from '../constants.js';
+import { ENV_WITNESS_URL, SESSION_PROXY_TOKEN_HEADER } from '../constants.js';
 import {
   createEvidence,
   type EvidenceApi,
@@ -328,6 +328,8 @@ interface SessionProxyRoute {
   appOrigin: URL;
   /** The session's per-session proxy for exactly that origin. */
   sessionOrigin: URL;
+  /** The session credential every request to that proxy must present. */
+  sessionToken: string;
 }
 
 /**
@@ -355,6 +357,8 @@ interface SessionProxyRoute {
  *   page: Playwright page used by the current test.
  *   appBaseURL: the primary app origin from the operator.
  *   sessionProxyURL: that origin's dedicated session-proxy origin.
+ *   sessionToken: that session's credential — the proxy refuses any
+ *     request that does not present it.
  *   onUnroutedOrigin: optional sink for unrouted same-host origins.
  *   initiatorForRequest: optional UI-vs-test-code classifier.
  *   additionalProxies: the DECLARED further origins and their proxies
@@ -364,11 +368,12 @@ export async function routePageThroughSessionProxy(
   page: Page,
   appBaseURL: string,
   sessionProxyURL: string,
+  sessionToken: string,
   onUnroutedOrigin?: (origin: string) => void,
   initiatorForRequest?: (method: string, url: string) => Promise<'page' | 'test-code' | 'unknown'>,
   additionalProxies: readonly { appOrigin: string; proxyUrl: string }[] = [],
 ): Promise<void> {
-  const routes = sessionProxyRoutes(appBaseURL, sessionProxyURL, additionalProxies);
+  const routes = sessionProxyRoutes(appBaseURL, sessionProxyURL, sessionToken, additionalProxies);
   if (routes.length === 0) return;
 
   await page.route('**/*', sessionProxyRoute(routes, onUnroutedOrigin, initiatorForRequest));
@@ -396,6 +401,7 @@ export async function routePageThroughSessionProxy(
 function sessionProxyRoutes(
   appBaseURL: string | null,
   sessionProxyURL: string | null,
+  sessionToken: string,
   additionalProxies: readonly { appOrigin: string; proxyUrl: string }[],
 ): SessionProxyRoute[] {
   const candidates: Array<{ appOrigin: string; proxyUrl: string }> = [
@@ -416,7 +422,7 @@ function sessionProxyRoutes(
     }
     if (appOrigin.origin === sessionOrigin.origin || seen.has(appOrigin.origin)) continue;
     seen.add(appOrigin.origin);
-    routes.push({ appOrigin, sessionOrigin });
+    routes.push({ appOrigin, sessionOrigin, sessionToken });
   }
   return routes;
 }
@@ -430,6 +436,17 @@ function sessionProxyRoute(
     const requestURL = new URL(route.request().url());
     const routed = routes.find((entry) => requestURL.origin === entry.appOrigin.origin);
     if (routed === undefined) {
+      // A page left ON the proxy origin (a relative redirect never moved
+      // it back to the app origin) is still this session's own channel:
+      // it must present the session credential or the proxy refuses it.
+      // Tagged and fallen through — never reported as an unrouted origin.
+      const sameSession = routes.find((entry) => requestURL.origin === entry.sessionOrigin.origin);
+      if (sameSession !== undefined) {
+        await route.fallback({
+          headers: { ...route.request().headers(), [SESSION_PROXY_TOKEN_HEADER]: sameSession.sessionToken },
+        });
+        return;
+      }
       if (onUnroutedOrigin !== undefined && isAppHostOrigin(requestURL, routes)) {
         onUnroutedOrigin(requestURL.origin);
       }
@@ -442,6 +459,7 @@ function sessionProxyRoute(
     const headers: Record<string, string> = {
       ...route.request().headers(),
       'x-gateforge-resource-type': route.request().resourceType(),
+      [SESSION_PROXY_TOKEN_HEADER]: routed.sessionToken,
     };
     if (initiator === 'test-code') headers['x-gateforge-initiator'] = 'test-code';
     // Yield to consumer context routes while carrying the session rewrite.
@@ -609,7 +627,7 @@ const extended = browserRunner.extend<EvidenceFixtures>({
         ? null
         : [new URL(appBaseURL), ...additionalProxies.map((entry) => new URL(entry.appOrigin))];
     const appOriginPrefixes = appOrigins === null ? null : appOrigins.map((origin) => `${origin.origin}/`);
-    const routes = sessionProxyRoutes(appBaseURL ?? null, session.proxyUrl, additionalProxies);
+    const routes = sessionProxyRoutes(appBaseURL ?? null, session.proxyUrl, session.sessionToken, additionalProxies);
     let pageObserverRegistered = false;
     const debuggingPort = browserDebuggingPorts.get(browser);
     // Authority cutover (0.13): the request carries ONLY session
@@ -724,7 +742,11 @@ const extended = browserRunner.extend<EvidenceFixtures>({
       // context guard catches only requests that missed the page route;
       // normal page routes rewrite first and fall through untouched here.
       const popupRoute = async (route: Route): Promise<void> => {
-        if (!active || initialPopupRoute === null || route.request().serviceWorker() !== null || !(appOriginPrefixes ?? []).some((prefix) => route.request().url().startsWith(prefix))) {
+        const popupURL = route.request().url();
+        const routedPopup =
+          (appOriginPrefixes ?? []).some((prefix) => popupURL.startsWith(prefix)) ||
+          routes.some((entry) => popupURL.startsWith(`${entry.sessionOrigin.origin}/`));
+        if (!active || initialPopupRoute === null || route.request().serviceWorker() !== null || !routedPopup) {
           await route.fallback();
           return;
         }
@@ -823,10 +845,11 @@ const extended = browserRunner.extend<EvidenceFixtures>({
     if (session.proxyUrl === null) {
       throw new Error(`${INFRA_FAILURE_MARKER}No session proxy for ${testInfo.testId}.`);
     }
+    const proxyUrl = session.proxyUrl;
     await use(wrapRequestContext(request, {
       ...(projectBaseURL(testInfo) === undefined ? {} : { baseURL: projectBaseURL(testInfo) }),
       ...(appBaseURL === undefined ? {} : { appBaseURL }),
-      sessionProxyUrl: async () => session.proxyUrl,
+      sessionProxy: async () => ({ proxyUrl, sessionToken: session.sessionToken }),
     }));
   },
   surface: async ({}, use): Promise<void> => {
@@ -943,7 +966,7 @@ export const request = {
       ...(baseURL === undefined ? {} : { baseURL }),
       ...(appBaseURL === undefined ? {} : { appBaseURL }),
       ...(options.maxRedirects === undefined ? {} : { maxRedirects: options.maxRedirects }),
-      sessionProxyUrl: async () => {
+      sessionProxy: async () => {
         let current: TestInfo;
         try {
           current = base.info();
@@ -958,7 +981,7 @@ export const request = {
         if (session === null || session.proxyUrl === null) {
           throw new Error(`${INFRA_FAILURE_MARKER}No supervisor-issued witness session proxy for ${owner.testId}.`);
         }
-        return session.proxyUrl;
+        return { proxyUrl: session.proxyUrl, sessionToken: session.sessionToken };
       },
     });
   },

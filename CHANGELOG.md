@@ -31,6 +31,15 @@
   out once: a second `sessions/resolve` for an open session is refused
   with 409 and seals that session `credential-contested`, which blocks
   the run.
+- **Fixed: a session proxy now refuses any request without that
+  session's token (`x-gateforge-session-token`, sent by the Playwright
+  fixture, `cy.request`, `gateforgeSupertest` and `gateforge_http`).** A
+  refused request seals the session as `credential-contested`, which
+  blocks the run. `routePageThroughSessionProxy` takes the session token
+  as its new fourth argument.
+- **Fixed: `test-gates --workers` above 1 and `--schedule` are refused
+  for runners other than Playwright**, which never used them: no runner
+  seals a value its run did not act on.
 
 ## 0.25.1
 

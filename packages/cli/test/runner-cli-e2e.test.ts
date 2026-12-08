@@ -656,6 +656,63 @@ function runnerFailures(repo: TempRepo): string {
 }
 
 describe('vitest+supertest through the real CLI', () => {
+  it('refuses --workers above 1 and --schedule for runner vitest, sealing neither', async () => {
+    const keyFile = provisionKeyRing();
+    await withTempRepo({}, async (repo) => {
+      installRepo(
+        repo,
+        'vitest',
+        `${gateforgeYml('vitest')}runtime: .gateforge/runtime.yml\n`,
+        {
+          'app.cjs': APP,
+          'vitest.config.mjs': VITEST_CONFIG,
+          'tests/green.test.mjs': VITEST_GREEN,
+        },
+        testMapYml('vitest', 'tests/green.test.mjs', ['creates account through the session proxy']),
+      );
+      repo.writeFiles({ '.gateforge/runtime.yml': 'schemaVersion: 1\nworkers: 2\n' });
+      linkVitestModules(repo);
+      repo.git(['add', '-A']);
+      repo.git(['commit', '--no-gpg-sign', '--quiet', '-m', 'vitest runner fixture']);
+      repo.writeFiles({ 'src/accounts.js': '// fixture source: the accounts resource lives here.\n// change: audited.\n' });
+      const port = await freePort();
+      const appUrl = await startApp(port, repo.root);
+      try {
+        const env = operatorEnv(repo, keyFile, appUrl);
+
+        // `--workers` shapes the Playwright execution only; runner vitest
+        // would still seal `workers` for a run that never used it.
+        const workersRun = await runCli(repo, ['test-gates', '--changed', '--workers', '2', '--format', 'json'], env);
+        expect(workersRun.code).toBe(2);
+        expect(workersRun.stderr).toContain('runner playwright');
+        expect(workersRun.stderr).toContain('vitest');
+        expect(workersRun.stderr).toContain('--workers 2');
+        expect(existsSync(repo.path('.gateforge/test-gates/execution-result.json'))).toBe(false);
+
+        // A VALID schedule file (it parses; parseScheduleFile runs before
+        // the runner check) is refused by the same check, same reason.
+        repo.writeFiles({
+          '.gateforge/schedule.json': `${JSON.stringify(
+            { schemaVersion: 1, waves: [{ groups: [['tests/green.test.mjs']] }] },
+            null,
+            2,
+          )}\n`,
+        });
+        const scheduleRun = await runCli(
+          repo,
+          ['test-gates', '--changed', '--schedule', '.gateforge/schedule.json', '--format', 'json'],
+          env,
+        );
+        expect(scheduleRun.code).toBe(2);
+        expect(scheduleRun.stderr).toContain('runner playwright');
+        expect(scheduleRun.stderr).toContain('vitest');
+        expect(scheduleRun.stderr).toContain('--schedule');
+        expect(existsSync(repo.path('.gateforge/test-gates/execution-result.json'))).toBe(false);
+      } finally {
+        CHILDREN.splice(0).forEach((child) => child.kill('SIGKILL'));
+      }
+    });
+  }, 120_000);
   it('seals a receipt for the observed create and refuses to credit a bypassed request', async () => {
     const keyFile = provisionKeyRing();
     await withTempRepo({}, async (repo) => {

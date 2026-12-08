@@ -40,6 +40,9 @@ const ENV_RUN_ID = 'GATEFORGE_RUN_ID';
 
 const RUN_HEADER = 'x-gateforge-run';
 
+/** Per-session credential header the session proxy requires (the same name the fixture sends). */
+const SESSION_PROXY_TOKEN_HEADER = 'x-gateforge-session-token';
+
 /**
  * How long a tagged call waits for the drain to open the session. The
  * wait starts AFTER the test spooled its own begin, so it bounds the
@@ -392,7 +395,31 @@ export function gateforgeSupertest(request: SupertestLike): (target: string) => 
           }),
         );
       }
-      return request(rewriteThroughProxy(target, credential.proxyUrl, appBaseUrl));
+      const rewritten = rewriteThroughProxy(target, credential.proxyUrl, appBaseUrl);
+      const inner = await request(rewritten);
+      // An unchanged target (not app-origin) is returned as-is. A
+      // rewritten one addresses the session proxy, which refuses any
+      // request without that session's token (handed out once by the
+      // resolve): wrap the Test each request method returns so it
+      // presents the credential.
+      if (rewritten === target) return inner;
+      const requestMethods: Record<string, true> = { get: true, post: true, put: true, patch: true, delete: true, head: true, options: true };
+      return new Proxy(inner, {
+        get(testObj, property) {
+          const value = Reflect.get(testObj, property, testObj);
+          if (typeof value !== 'function' || !(requestMethods[property as string] ?? false)) return value;
+          return (...methodArgs: unknown[]) => {
+            const test = (value as (...args: unknown[]) => SupertestTest).apply(testObj, methodArgs);
+            const set = test['set'];
+            if (typeof set !== 'function') return test;
+            return (set as (name: string, value: string) => SupertestTest).call(
+              test,
+              SESSION_PROXY_TOKEN_HEADER,
+              credential.sessionToken,
+            );
+          };
+        },
+      });
     })();
   };
 }

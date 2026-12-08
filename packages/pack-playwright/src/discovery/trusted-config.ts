@@ -38,7 +38,9 @@
  *   fullyParallel: false. A test never keeps another test's session
  *   credential: the witness hands each session's credential out once, and
  *   a second resolve seals that session `credential-contested`, which
- *   blocks the run;
+ *   blocks the run. The session proxy refuses any request without that
+ *   session's token (`x-gateforge-session-token`) the same way, so a bare
+ *   port address cannot feed another test's session either;
  * - retries: 0, forbidOnly: true (required retries are zero; `.only`
  *   in a required run is a runner-level error);
  * - no globalSetup/globalTeardown, no webServer, no consumer reporters.

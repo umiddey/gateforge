@@ -173,7 +173,6 @@ import {
   type QueueObservation,
   type RecordOrigin,
   type TracedSession,
-  type TwinShape,
 } from '@gate-forge/core';
 import { canonicalOf } from '../json.js';
 import {
@@ -187,6 +186,7 @@ import {
   OBSERVED_KIND,
   PERSISTENCE_KIND,
   RUN_HEADER,
+  SESSION_PROXY_TOKEN_HEADER,
   VERIFIER_HEADER,
 } from '../constants.js';
 import { PageObserverRegistrationError, registerPageObserver, sweepPageVisits } from './page-observer-registration.js';
@@ -1050,6 +1050,13 @@ async function closeProxyListeners(servers: Server[]): Promise<void> {
  * as an engine observation stamped with that session id and the
  * witness-monotonic completion tick.
  *
+ * A session port is a capability, not an open relay: it is a bare
+ * host:port with no identity of its own, so every request must present
+ * that session's token (`x-gateforge-session-token`, handed out once by
+ * `/sessions/resolve`). A request without it is refused 403 — never
+ * forwarded, recorded, or counted — and the session seals
+ * `credential-contested`, which blocks the run.
+ *
  * The proxy listens on EVERY loopback address that origin's hostname
  * resolved to, all on ONE port: a browser tries every resolved address,
  * but a Node-only client (Playwright's APIRequestContext) connects to the
@@ -1136,6 +1143,30 @@ async function startObservedProxy(
   // proxy: each loopback address gets its own Server
   // object, all serving the same exchanges.
   const proxyHandler = (req: IncomingMessage, res: ServerResponse): void => {
+    // A dedicated session port is a capability, not an open relay: the
+    // bare host:port carries no identity, so every request must present
+    // that session's token (handed out once by /sessions/resolve). A
+    // request without it is refused 403 — nothing is forwarded, recorded,
+    // or counted — and the session seals `credential-contested` (the
+    // traffic was not the owner's, so the run is incomplete). The shared
+    // proxy (sessionId null) stays unauthenticated: the run token gates
+    // it at HTTP level, and its traffic is unattributed by design.
+    if (sessionId !== null) {
+      const session = state.sessions.get(sessionId);
+      const presented = req.headers[SESSION_PROXY_TOKEN_HEADER];
+      const tokenOk =
+        session !== undefined &&
+        typeof presented === 'string' &&
+        timingSafeEqual(presented, session.token);
+      if (!tokenOk) {
+        req.resume();
+        sendJson(res, 403, { error: 'session proxy: missing or wrong session token' });
+        if (session !== undefined && session.status === 'open') {
+          void sealOpenSession(state, session, 'credential-contested');
+        }
+        return;
+      }
+    }
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {

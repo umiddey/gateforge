@@ -57,6 +57,7 @@ RUN_ID_ENV = "GATEFORGE_RUN_ID"
 APP_BASE_URL_ENV = "GATEFORGE_APP_BASE_URL"
 
 RUN_HEADER = "x-gateforge-run"
+SESSION_PROXY_TOKEN_HEADER = "x-gateforge-session-token"
 CLAIM_INJECTIONS_FILE = "claim-injections.json"
 
 SESSION_RESOLVE_TIMEOUT_SECONDS = 5.0
@@ -278,6 +279,7 @@ def _proxied_client(session):
         """Rewrites app-origin requests onto the session proxy origin."""
 
         def handle_request(self, request):
+            rewritten = False
             if (
                 app is not None
                 and request.url.host == app.hostname
@@ -285,6 +287,21 @@ def _proxied_client(session):
                 == (app.port or (443 if app.scheme == "https" else 80))
             ):
                 request.url = request.url.copy_with(host=proxy.hostname, port=proxy.port)
+                rewritten = True
+            # The session proxy refuses any request without that
+            # session's token (handed out once by the resolve): every
+            # request it will forward — a rewritten app-origin hop, or
+            # one addressed directly at the proxy (base_url = proxy_url)
+            # — presents the credential. A stale header is dropped first
+            # so a caller cannot smuggle a wrong token past the check.
+            if rewritten or (
+                request.url.host == proxy.hostname
+                and (request.url.port or 80) == (proxy.port or 80)
+            ):
+                stale = [key for key in request.headers if key.lower() == SESSION_PROXY_TOKEN_HEADER]
+                for key in stale:
+                    del request.headers[key]
+                request.headers[SESSION_PROXY_TOKEN_HEADER] = session.session_token
             return inner.handle_request(request)
 
     base_url = session.app_base_url or session.proxy_url

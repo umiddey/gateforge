@@ -42,6 +42,7 @@ const { routePageThroughSessionProxy } = createRequire(import.meta.url)(
     page: Page,
     appBaseURL: string,
     sessionProxyURL: string,
+    sessionToken: string,
   ) => Promise<void>;
 };
 
@@ -148,7 +149,7 @@ describe('browser-driven observation proxy (real chromium, playwright-evidence)'
       try {
         const context = await browser.newContext();
         const page = await context.newPage();
-        await routePageThroughSessionProxy(page, target.url, session.proxyUrl as string);
+        await routePageThroughSessionProxy(page, target.url, session.proxyUrl as string, session.sessionToken as string);
         await page.goto(`${target.url}/`);
         expect((await page.locator('h1').textContent())?.trim()).toBe('Contracts');
         const [response] = await Promise.all([

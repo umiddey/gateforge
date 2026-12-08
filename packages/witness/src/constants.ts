@@ -32,6 +32,9 @@ export const ENV_FINGERPRINT_HEADER = 'x-gateforge-env-fingerprint';
 /** Marker header the SUT (or its attestation proxy) may present. */
 export const ATTESTATION_SCOPE_HEADER = 'x-gateforge-attestation-scope';
 
+/** Per-session credential header a test's own traffic presents to its session proxy (stripped before forwarding). */
+export const SESSION_PROXY_TOKEN_HEADER = 'x-gateforge-session-token';
+
 /** Evidence kinds the witness /records endpoint accepts (plan §5.3). */
 export const UI_ACTION_KIND = 'ui.action';
 export const UI_VISIBLE_RESULT_KIND = 'ui.visible-result';
