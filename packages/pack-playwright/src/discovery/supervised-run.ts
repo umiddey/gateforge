@@ -236,6 +236,17 @@ export interface SupervisedRunOptions {
     /** Planned projects classified as upstream prerequisites by the CLI. */
     prerequisiteProjects: readonly string[];
   };
+  /**
+   * Total Playwright worker limit (`1..32`, default `1`), passed to
+   * {@link synthesizeTrustedConfig} and `--workers=<N>` on the runner CLI.
+   */
+  workers?: number;
+  /**
+   * Optional canonical project-name aliases (`syntheticProject ->
+   * originalProject | null`) passed as trusted constructor data to
+   * the engine reporter.
+   */
+  projectAliases?: Readonly<Record<string, string | null>>;
 }
 
 /**
@@ -447,6 +458,7 @@ export async function executeSupervisedPlaywright(
   // engine gives every body project it as the first dependency and gives
   // it the full prerequisite closure, so the runner's own scheduler puts
   // one prepared snapshot between the prerequisites and every body.
+  const workers = options.workers ?? 1;
   const { configPath } = synthesizeTrustedConfig({
     cwd,
     nativeConfigDir: consumerConfigDir,
@@ -464,6 +476,8 @@ export async function executeSupervisedPlaywright(
     ...(options.projects !== undefined ? { projects: options.projects } : {}),
     ...(options.expectTimeoutMs !== undefined ? { expectTimeoutMs: options.expectTimeoutMs } : {}),
     ...(options.trace !== undefined ? { trace: options.trace } : {}),
+    ...(options.workers !== undefined ? { workers: options.workers } : {}),
+    ...(options.projectAliases !== undefined ? { projectAliases: options.projectAliases } : {}),
     ...(freeze === null
       ? options.projectScopes === undefined
         ? {}
@@ -503,7 +517,7 @@ export async function executeSupervisedPlaywright(
         '--config',
         configPath,
         '--retries=0',
-        '--workers=1',
+        `--workers=${String(workers)}`,
         ...locations,
         ...controlLocation,
       ];

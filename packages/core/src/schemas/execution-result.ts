@@ -257,6 +257,16 @@ export const ExecutionResultSchema = z
     /** 64-hex domain-separated environment identity (node/platform/arch/engines). */
     environmentIdentity: z.string().regex(HEX64, 'environmentIdentity must be 64-char lowercase hex'),
     /**
+     * Sealed Playwright worker count when parallelism > 1. Omitted when
+     * serial (`workers: 1`), so default runs stay byte-identical.
+     */
+    workers: z.number().int().min(1).max(32).optional(),
+    /**
+     * Sealed SHA-256 digest of the canonical `--schedule` JSON when a
+     * wave/group schedule was used. Omitted when unscheduled.
+     */
+    scheduleDigest: z.string().regex(HEX64, 'scheduleDigest must be 64-char lowercase hex').optional(),
+    /**
      * Timing chaos (E63): the seeded release plan this run executed
      * under, plus the schedule the proxy actually used. Additive and
      * optional, so every run without `--chaos` stays byte-identical.

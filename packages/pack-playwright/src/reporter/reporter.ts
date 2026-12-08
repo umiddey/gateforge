@@ -290,6 +290,14 @@ export interface GateforgeReporterOptions {
    * means every reported test is a candidate case, exactly as before.
    */
   controlSpecPath?: string;
+
+  /**
+   * Optional canonical project-name aliases (`syntheticProject ->
+   * originalProject | null`) for scheduled wave/group runs, handed as
+   * trusted constructor data so spool, witness, outcomes, and freeze
+   * audit see canonical project identities.
+   */
+  projectAliases?: Readonly<Record<string, string | null>>;
 }
 
 /**
@@ -329,6 +337,11 @@ export class GateforgeReporter {
    * speak about the candidate's own tests only.
    */
   private readonly controlSpecPath: string | null;
+  /**
+   * Canonical project-name aliases (`syntheticProject -> originalProject | null`)
+   * handed as trusted constructor data when scheduled wave/group splitting is active.
+   */
+  private readonly projectAliases: Readonly<Record<string, string | null>> | null;
 
   constructor(options: GateforgeReporterOptions = {}) {
     const stateDir = options.stateDir ?? process.env[ENV_STATE_DIR];
@@ -353,6 +366,8 @@ export class GateforgeReporter {
       options.controlSpecPath !== undefined && options.controlSpecPath.length > 0
         ? resolve(options.controlSpecPath)
         : null;
+    this.projectAliases =
+      options.projectAliases !== undefined ? { ...options.projectAliases } : null;
     const wired =
       (process.env[ENV_WITNESS_URL] ?? '') !== '' ||
       (this.resolved.stateDir ?? '') !== '';
@@ -738,19 +753,28 @@ export class GateforgeReporter {
    * never a fabricated project.
    */
   private projectOf(test: ReporterTest): string | null {
+    let raw: string | null = null;
     let suite = test.parent ?? null;
     while (suite !== null) {
       if (suite.type !== undefined) {
         if (suite.type === 'project') {
-          return typeof suite.title === 'string' && suite.title.length > 0 ? suite.title : null;
+          raw = typeof suite.title === 'string' && suite.title.length > 0 ? suite.title : null;
+          break;
         }
         if (suite.type === 'root') break;
       } else if (suite.location === undefined || suite.location === null) {
-        return typeof suite.title === 'string' && suite.title.length > 0 ? suite.title : null;
+        raw = typeof suite.title === 'string' && suite.title.length > 0 ? suite.title : null;
+        break;
       }
       suite = suite.parent ?? null;
     }
-    return typeof test.project?.name === 'string' && test.project.name.length > 0 ? test.project.name : null;
+    if (raw === null && suite?.type !== 'project') {
+      raw = typeof test.project?.name === 'string' && test.project.name.length > 0 ? test.project.name : null;
+    }
+    if (raw !== null && this.projectAliases !== null && Object.hasOwn(this.projectAliases, raw)) {
+      return this.projectAliases[raw] ?? null;
+    }
+    return raw;
   }
 
   /**

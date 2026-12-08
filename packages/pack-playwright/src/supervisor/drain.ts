@@ -271,6 +271,12 @@ export function startSupervisorSpoolDrain(options: {
   let freezeSettled: Promise<void> = Promise.resolve();
 
   let settling: Promise<void> = Promise.resolve();
+  // Per-worker lifecycle chains so parallel workers never block each
+  // other's openSession behind another worker's HTTP round-trip (past
+  // fixture.ts's 5s resolveSessionBounded). A worker's first event
+  // starts from `settling` so pre-run declaration registrations still
+  // precede any session open.
+  const workerChains = new Map<number, Promise<void>>();
 
   // Outcome-end chains (observe finalize → seal) that run OFF the
   // critical path. The serial drain delayed EVERY later spool event
@@ -685,8 +691,9 @@ const releaseReachedWaiters = (): void => {
     const { events, nextOffset } = readSpoolEvents(spoolFile, offset);
     offset = nextOffset;
     for (const event of events) {
-      const previous = settling;
-      settling = previous
+      const workerKey = event.workerIndex;
+      const previous = workerChains.get(workerKey) ?? settling;
+      const next = previous
         .then(() => handleEvent(event))
         .catch((error: unknown) => {
           // A refused open (e.g. outside the registered expected set) is
@@ -698,6 +705,7 @@ const releaseReachedWaiters = (): void => {
               `'${event.testId}': ${(error as Error).message}`,
           );
         });
+      workerChains.set(workerKey, next);
     }
     // The preparation-freeze request (global snapshot barrier): the
     // controller worker writes it once it has finished every prerequisite
@@ -818,6 +826,7 @@ const releaseReachedWaiters = (): void => {
       await loop.catch(() => undefined);
       await drainOnce();
       await settling;
+      await Promise.all(workerChains.values());
       // Every queued outcome chain must be settled before anything
       // reads the run: the report returns `observeNotes`, the freeze
       // handler polls for sealed prerequisite sessions, and the

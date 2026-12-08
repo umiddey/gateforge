@@ -25,8 +25,8 @@ import type { ExpectedSetRequest, SessionCloseRequest, SessionOpenRequest } from
 
 /** Per-path response delays; every unlisted path answers after 10 ms. */
 const DELAYS_MS: Record<string, number> = {
-  '/sessions/open': 180, // ≥ 80 % of the 200 ms budget → near-budget
-  '/runs/expected-set': 250, // beyond the 200 ms budget → aborts
+  '/sessions/open': 340, // ≥ 80 % of the 400 ms budget → near-budget
+  '/runs/expected-set': 460, // beyond the 400 ms budget → aborts
 };
 
 // Built, never written as a literal: the loopback host.
@@ -57,10 +57,10 @@ afterAll(async () => {
 
 describe('SupervisorClient per-path timing (plan 20261021_0030_gf_infra_visibility P3)', () => {
   it('counts calls, keeps the slowest and the near-budget calls per path', async () => {
-    const client = new SupervisorClient(baseUrl, 'run-token', 'verifier-key', 200);
+    const client = new SupervisorClient(baseUrl, 'run-token', 'verifier-key', 400);
     const open: SessionOpenRequest = { testId: 't1', workerIndex: 0 };
     const close: SessionCloseRequest = { sessionId: 'sess-t1' };
-    await client.openSession(open); // 180 ms → ≥ 80 % of the 200 ms budget
+    await client.openSession(open); // 340 ms → ≥ 80 % of the 400 ms budget
     await client.openSession(open);
     await client.closeSession(close); // 10 ms → well under budget
 
@@ -70,15 +70,15 @@ describe('SupervisorClient per-path timing (plan 20261021_0030_gf_infra_visibili
     // reads undefined and fails the expectation below.
     expect(snapshot[1]?.count).toBe(2);
     expect(snapshot[1]?.nearBudget).toBe(2);
-    expect(snapshot[1]?.budgetMs).toBe(200);
-    expect(snapshot[1]?.maxMs).toBeGreaterThanOrEqual(175);
+    expect(snapshot[1]?.budgetMs).toBe(400);
+    expect(snapshot[1]?.maxMs).toBeGreaterThanOrEqual(335);
     expect(snapshot[1]?.maxMs).toBeLessThan(1000);
     expect(snapshot[0]?.count).toBe(1);
     expect(snapshot[0]?.nearBudget).toBe(0);
   });
 
   it('counts a timed-out call at (about) its full budget', async () => {
-    const client = new SupervisorClient(baseUrl, 'run-token', 'verifier-key', 200);
+    const client = new SupervisorClient(baseUrl, 'run-token', 'verifier-key', 400);
     const register: ExpectedSetRequest = { tests: [] };
     await expect(client.registerExpectedSet(register)).rejects.toBeInstanceOf(WitnessRequestError);
 
@@ -87,8 +87,8 @@ describe('SupervisorClient per-path timing (plan 20261021_0030_gf_infra_visibili
     expect(snapshot[0]?.path).toBe('/runs/expected-set');
     expect(snapshot[0]?.count).toBe(1);
     expect(snapshot[0]?.nearBudget).toBe(1);
-    expect(snapshot[0]?.budgetMs).toBe(200);
-    expect(snapshot[0]?.maxMs).toBeGreaterThanOrEqual(195);
+    expect(snapshot[0]?.budgetMs).toBe(400);
+    expect(snapshot[0]?.maxMs).toBeGreaterThanOrEqual(395);
   });
 
   it('times the GET exchanges too, not only the POST funnel', async () => {
