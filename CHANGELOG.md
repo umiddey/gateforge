@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.26.0
+
+- **Added: sealed multi-worker `test-gates` runs — `--workers <n>` and
+  `--schedule <path>`.** A supervised `--changed`/`--test` run can now
+  execute Playwright with up to N workers (default stays 1) and order
+  body specs through a repo-relative schedule JSON
+  (`{schemaVersion:1, waves:[{groups:string[][]}]}`): each group runs
+  serial, wave N+1 starts only after wave N finishes, and
+  `projectAliases` keeps canonical project names in the spool, witness,
+  outcomes and receipt. `--workers` is capped by the `workers` key in
+  `.gateforge/runtime.yml` (1..32), which is itself bound into the
+  trusted policy digest, so a candidate cannot raise its own
+  parallelism; the schedule must name every planned body file — a
+  duplicate, unknown or missing one exits 2 before any test runs. A run
+  with `workers > 1` and/or a schedule seals `workers` and the
+  schedule's SHA-256 (`scheduleDigest`) into the authenticated
+  execution result, MAC-bound like the rest of the seal, so `check`
+  grades the exact parallelism and ordering that ran; serial unscheduled
+  runs stay byte-identical to 0.25.x (neither field is written). A
+  schedule that fails against the planned rows stops the witness and
+  exits non-zero instead of hanging.
+
 ## 0.25.1
 
 - **Fixed: a `Table` from a library outside SQLAlchemy no longer voids the

@@ -1,6 +1,6 @@
 {
   "name": "@gate-forge/pack-react-router",
-  "version": "0.25.1",
+  "version": "0.26.0",
   "license": "Apache-2.0",
   "description": "Generic React Router page reader: JSX and object route trees become ui.page resources (page:loads, page:data-ok obligations).",
   "type": "module",

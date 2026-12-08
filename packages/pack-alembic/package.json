@@ -1,6 +1,6 @@
 {
   "name": "@gate-forge/pack-alembic",
-  "version": "0.25.1",
+  "version": "0.26.0",
   "license": "Apache-2.0",
   "description": "Alembic migration obligations pack: static lineage verification, engine-run roundtrip on disposable database, data-preservation checks, and multi-developer merge safety.",
   "type": "module",
