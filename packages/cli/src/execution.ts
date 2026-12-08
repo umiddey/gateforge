@@ -1032,6 +1032,10 @@ export interface SealExecutionResultInput {
   /** Run start/end instants (ISO-8601). */
   startedAt: string;
   finishedAt: string;
+  /** Sealed Playwright worker count when > 1 (omitted when serial). */
+  workers?: number;
+  /** Sealed SHA-256 digest of the canonical `--schedule` JSON when scheduled. */
+  scheduleDigest?: string;
 }
 
 /** One recorded chaos release decision (method + pathname, k, delay). */
@@ -1119,6 +1123,8 @@ export function sealExecutionResult(input: SealExecutionResultInput): SealedExec
       ? { sessionTrace: input.sessionTrace }
       : {}),
     ...(input.chaos !== undefined ? { chaos: input.chaos } : {}),
+    ...(input.workers !== undefined && input.workers > 1 ? { workers: input.workers } : {}),
+    ...(input.scheduleDigest !== undefined ? { scheduleDigest: input.scheduleDigest } : {}),
     runnerExit: input.envelope.processExit,
     complete: supervision.complete,
     causes: supervision.findings.map((finding) => ({

@@ -77,6 +77,7 @@ import {
   evaluateObligation,
   LOCAL_UNISOLATED_BOUNDARY,
   humanMessage,
+  isNormalizedRepoRelativePath,
   isWitnessedRecord,
   renderRun,
   requiredCaseSetDigestOf,
@@ -176,6 +177,7 @@ import {
   type NativeInstance,
   type NativeListResult,
   type PageObservationContext,
+  type ProjectScope,
   type RunnerEnumeration,
   type RunnerExecuteRequest,
   type RunnerTestIdentity,
@@ -338,7 +340,11 @@ export const TEST_GATES_USAGE =
   '       --test <selector> (repeatable, requires --result-only): run only the named tests, witnessed. A\n' +
   '       selector is a logical key or a unique substring of one. A hand-picked test list never seals a\n' +
   '       receipt, so it is refused without --result-only. An unknown or ambiguous selector exits 2 with\n' +
-  '       the candidate keys listed — a narrower selection is never guessed';
+  '       the candidate keys listed — a narrower selection is never guessed\n' +
+  '       --workers <n> (supervised --changed/--test only, default 1): run Playwright with up to N workers\n' +
+  '       (bounded by runtime.yml workers, 1..32)\n' +
+  '       --schedule <path> (supervised --changed/--test only): repo-relative JSON {schemaVersion:1,\n' +
+  '       waves:[{groups:string[][]}]} splitting body specs into wave-chained serial groups';
 
 /**
  * Runs the test-gates subcommand.
@@ -360,9 +366,11 @@ export async function testGatesCommand(io: Io, argv: readonly string[]): Promise
   }
   rejectUnknownFlags(
     options,
-    ['suite', 'out', 'format', 'witness-url', 'run-token', 'run-timeout-min', 'progress', 'changed', 'scope', 'result-only', 'test', 'chaos', 'help'],
+    ['suite', 'out', 'format', 'witness-url', 'run-token', 'run-timeout-min', 'progress', 'changed', 'scope', 'result-only', 'test', 'chaos', 'workers', 'schedule', 'help'],
     TEST_GATES_USAGE,
   );
+  const workers = parseWorkersFlag(stringFlag(options, 'workers'));
+  const schedulePath = stringFlag(options, 'schedule');
   const compatibilityError = installedPlaywrightCompatibilityError();
   if (compatibilityError !== null) {
     writeLine(io.stderr, compatibilityError);
@@ -480,6 +488,8 @@ export async function testGatesCommand(io: Io, argv: readonly string[]): Promise
         resultOnly,
         testSelectors,
         chaos,
+        workers,
+        schedulePath,
         verifierKeyring,
       });
     } finally {
@@ -491,6 +501,9 @@ export async function testGatesCommand(io: Io, argv: readonly string[]): Promise
         rmSync(isolatedStateDir, { recursive: true, force: true });
       }
     }
+  }
+  if (workers > 1 || schedulePath !== undefined) {
+    throw new UsageError('test-gates: --workers and --schedule require --changed or --test');
   }
   return legacyTestGates(io, {
     suite,
@@ -656,6 +669,208 @@ function runtimeTrace(cwd: string): 'off' | 'on' | 'retain-on-failure' | 'on-fir
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Parses `--workers <n>` (integer `1..32`, default `1`).
+ *
+ * Args:
+ *   raw: flag value or undefined.
+ *
+ * Returns:
+ *   number: worker count in `1..32`.
+ * @throws UsageError on non-integer or out-of-range value.
+ */
+export function parseWorkersFlag(raw: string | undefined): number {
+  if (raw === undefined) return 1;
+  if (!/^\d+$/.test(raw)) {
+    throw new UsageError(`test-gates: --workers must be an integer in 1..32 (got '${raw}')`);
+  }
+  const value = Number(raw);
+  if (value < 1 || value > 32) {
+    throw new UsageError(`test-gates: --workers must be between 1 and 32 (got '${raw}')`);
+  }
+  return value;
+}
+
+/**
+ * Reads `runtime.yml` `workers` cap (default `1` per D1).
+ *
+ * Args:
+ *   cwd: repository root.
+ *
+ * Returns:
+ *   number: configured maximum workers (`1..32`).
+ */
+function runtimeWorkers(cwd: string): number {
+  try {
+    return loadRuntimeConfigAt(cwd, loadConfigAt(cwd).runtime)?.workers ?? 1;
+  } catch {
+    return 1;
+  }
+}
+
+interface ParsedSchedule {
+  schemaVersion: 1;
+  waves: Array<{ groups: string[][] }>;
+  files: Set<string>;
+  digest: string;
+}
+
+/**
+ * Reads and validates a `--schedule <path>` JSON file.
+ *
+ * Args:
+ *   cwd: repository root.
+ *   schedulePath: normalized repo-relative POSIX path.
+ *
+ * Returns:
+ *   ParsedSchedule: validated waves, unique file set, and canonical SHA-256 digest.
+ * @throws UsageError on invalid path, unreadable/malformed JSON, or duplicate/invalid spec path.
+ */
+function parseScheduleFile(cwd: string, schedulePath: string): ParsedSchedule {
+  if (!isNormalizedRepoRelativePath(schedulePath)) {
+    throw new UsageError(`test-gates: --schedule path must be a normalized repo-relative POSIX path (got '${schedulePath}')`);
+  }
+  const abs = resolve(cwd, schedulePath);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(abs, 'utf8'));
+  } catch (error) {
+    throw new UsageError(`test-gates: could not read --schedule '${schedulePath}': ${(error as Error).message}`);
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new UsageError(`test-gates: --schedule '${schedulePath}' must be a JSON object`);
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj['schemaVersion'] !== 1 || !Array.isArray(obj['waves'])) {
+    throw new UsageError(`test-gates: --schedule '${schedulePath}' must have { schemaVersion: 1, waves: [...] }`);
+  }
+  const files = new Set<string>();
+  const waves: Array<{ groups: string[][] }> = [];
+  for (const wave of obj['waves']) {
+    if (typeof wave !== 'object' || wave === null || Array.isArray(wave) || !Array.isArray((wave as Record<string, unknown>)['groups'])) {
+      throw new UsageError(`test-gates: --schedule '${schedulePath}' wave must be { groups: string[][] }`);
+    }
+    const groups: string[][] = [];
+    for (const group of (wave as { groups: unknown[] }).groups) {
+      if (!Array.isArray(group)) {
+        throw new UsageError(`test-gates: --schedule '${schedulePath}' group must be an array of file paths`);
+      }
+      const nextGroup: string[] = [];
+      for (const item of group) {
+        if (typeof item !== 'string' || !isNormalizedRepoRelativePath(item)) {
+          throw new UsageError(`test-gates: --schedule '${schedulePath}' contains invalid file path '${String(item)}'`);
+        }
+        if (files.has(item)) {
+          throw new UsageError(`test-gates: --schedule '${schedulePath}' lists duplicate file '${item}'`);
+        }
+        files.add(item);
+        nextGroup.push(item);
+      }
+      groups.push(nextGroup);
+    }
+    waves.push({ groups });
+  }
+  const canonical = { schemaVersion: 1 as const, waves };
+  return {
+    ...canonical,
+    files,
+    digest: sha256Canonical(canonical as unknown as Record<string, never>),
+  };
+}
+
+/**
+ * Splits body `ProjectScope`s into wave-chained serial-group scopes (`workers: 1`)
+ * and builds trusted `projectAliases` mapping synthetic names back to canonical projects.
+ *
+ * Args:
+ *   plannedRows: planned test rows for the run.
+ *   plannedScopes: pre-freeze project scopes.
+ *   prerequisiteProjects: upstream prerequisite project names (kept untouched).
+ *   schedule: validated `--schedule` document.
+ *
+ * Returns:
+ *   ScheduledScopes: rewritten scopes plus synthetic-to-canonical aliases.
+ * @throws UsageError if any planned body file is missing from the schedule.
+ */
+interface ScheduledScopes {
+  scopes: ProjectScope[];
+  projectAliases: Record<string, string | null>;
+}
+
+function splitBodyScopesBySchedule(
+  plannedRows: readonly PlannedRow[],
+  plannedScopes: readonly ProjectScope[],
+  prerequisiteProjects: readonly string[],
+  schedule: ParsedSchedule,
+): ScheduledScopes {
+  const prereqSet = new Set(prerequisiteProjects);
+  const scopeByName = new Map(plannedScopes.map((scope) => [scope.name, scope]));
+  const prereqScopes = plannedScopes.filter((scope) => prereqSet.has(scope.name));
+  const bodyFilesMap = new Map<string, Set<string | null>>();
+  for (const row of plannedRows) {
+    const project = row.planned.project;
+    if (project !== null && prereqSet.has(project)) continue;
+    if (!schedule.files.has(row.planned.file)) {
+      throw new UsageError(`test-gates: --schedule is missing planned body file '${row.planned.file}'`);
+    }
+    let set = bodyFilesMap.get(row.planned.file);
+    if (set === undefined) {
+      set = new Set();
+      bodyFilesMap.set(row.planned.file, set);
+    }
+    set.add(project);
+  }
+  const bodyScopes: ProjectScope[] = [];
+  const projectAliases: Record<string, string | null> = Object.create(null) as Record<string, string | null>;
+  let prevWaveNames: string[] = [];
+  for (let wIdx = 0; wIdx < schedule.waves.length; wIdx += 1) {
+    const wave = schedule.waves[wIdx]!;
+    const currentWaveNames: string[] = [];
+    for (let gIdx = 0; gIdx < wave.groups.length; gIdx += 1) {
+      const group = wave.groups[gIdx]!;
+      const byProject = new Map<string | null, string[]>();
+      for (const file of group) {
+        const projectsForFile = bodyFilesMap.get(file);
+        if (projectsForFile === undefined) continue;
+        for (const origProject of projectsForFile) {
+          const list = byProject.get(origProject) ?? [];
+          list.push(file);
+          byProject.set(origProject, list);
+        }
+      }
+      const entries = [...byProject.entries()].sort(([a], [b]) =>
+        (a ?? '') < (b ?? '') ? -1 : (a ?? '') > (b ?? '') ? 1 : 0,
+      );
+      for (const [origProject, files] of entries) {
+        let syn = `${origProject ?? '__unscoped'}__gf_w${String(wIdx)}_g${String(gIdx)}`;
+        while (prereqSet.has(syn) || Object.hasOwn(projectAliases, syn)) {
+          syn = `${syn}_u`;
+        }
+        projectAliases[syn] = origProject;
+        currentWaveNames.push(syn);
+        const origScope = origProject !== null ? scopeByName.get(origProject) : undefined;
+        const origPrereqDeps = (origScope?.dependencies ?? []).filter((dep) => prereqSet.has(dep));
+        const deps = [...new Set([...origPrereqDeps, ...prevWaveNames])].sort();
+        bodyScopes.push({
+          name: syn,
+          files: [...new Set(files)].sort(),
+          workers: 1,
+          ...(deps.length > 0 ? { dependencies: deps } : {}),
+          ...(origScope?.storageState !== undefined ? { storageState: origScope.storageState } : {}),
+          ...(origScope?.timeoutMs !== undefined ? { timeoutMs: origScope.timeoutMs } : {}),
+        });
+      }
+    }
+    if (currentWaveNames.length > 0) {
+      prevWaveNames = currentWaveNames;
+    }
+  }
+  return {
+    scopes: [...prereqScopes, ...bodyScopes],
+    projectAliases,
+  };
 }
 
 
@@ -1075,6 +1290,10 @@ export interface SupervisedOptions {
    * never seals.
    */
   chaos?: { seed: number } | null;
+  /** Playwright worker count (`1..32`, default `1`, capped by `runtime.yml workers`). */
+  workers?: number;
+  /** Repo-relative `--schedule <path>` JSON for wave/group splitting. */
+  schedulePath?: string;
   /** Trusted key ring resolved before candidate materialization, when provided. */
   verifierKeyring?: VerifierKeyring | null;
   /** Trusted staged-candidate changed paths supplied by the pre-commit orchestrator. */
@@ -2520,6 +2739,18 @@ async function runSupervisedTestGatesInner(
   // document is re-read for an in-process caller, and neither declaring
   // one keeps `trace: 'off'` in the generated config.
   const trace = options.trace ?? runtimeTrace(io.cwd);
+  const workers = options.workers ?? 1;
+  if (!Number.isInteger(workers) || workers < 1 || workers > 32) {
+    throw new UsageError(`test-gates: --workers must be an integer in 1..32 (got ${String(workers)})`);
+  }
+  const workersCap = runtimeWorkers(io.cwd);
+  if (workers > workersCap) {
+    throw new UsageError(
+      `test-gates: --workers ${String(workers)} exceeds runtime.yml workers cap (${String(workersCap)})`,
+    );
+  }
+  const parsedSchedule =
+    options.schedulePath !== undefined ? parseScheduleFile(io.cwd, options.schedulePath) : null;
   // The reuse digest is the IDENTITY of the dependency bytes this run
   // executes against, and it must be the same value whoever computes it.
   // ONE resolver owns that value: the commit hook hands over the digest
@@ -4480,6 +4711,27 @@ async function runSupervisedTestGatesInner(
   // spawns. The drain below feeds it from the SAME event the `--progress`
   // stream consumes, so the stall watchdog and the progress stream share
   // one signal instead of two.
+  let scheduled: ScheduledScopes | null = null;
+  if (parsedSchedule !== null) {
+    // A schedule that fails against the planned rows is an invocation
+    // error, not a run finding: the witness is already live here, so it
+    // must be stopped before the error propagates or the process hangs
+    // on the live child (same teardown as the registration-diff guard).
+    try {
+      scheduled = splitBodyScopesBySchedule(
+        plannedRows,
+        plannedScopes,
+        freezePlan?.prerequisiteProjects ?? [],
+        parsedSchedule,
+      );
+    } catch (error) {
+      if (spawnedWitness !== null) await stopWitnessProcess(io, spawnedWitness);
+      if (armedFreeze !== null) removeFreezeSpecDir(armedFreeze.control);
+      throw error;
+    }
+  }
+  const effectiveScopes = scheduled === null ? plannedScopes : scheduled.scopes;
+  const projectAliases = scheduled?.projectAliases;
   const runActivity: RunActivity = {};
   const adapter = runnerName === 'playwright'
     ? new PlaywrightAdapter({
@@ -4497,7 +4749,9 @@ async function runSupervisedTestGatesInner(
               plannedRows.map((row) => row.planned.project).filter((project): project is string => project !== null),
             ),
           ],
-          projectScopes: plannedScopes,
+          projectScopes: effectiveScopes,
+          ...(workers > 1 ? { workers } : {}),
+          ...(projectAliases !== undefined ? { projectAliases } : {}),
           ...(armedFreeze === null || freezePlan === null
             ? {}
             : {
@@ -5412,6 +5666,8 @@ async function runSupervisedTestGatesInner(
     ...(chaosRun === null
       ? {}
       : { chaos: { ...chaosRun, schedule: chaosSchedule ?? [] } }),
+    ...(workers > 1 ? { workers } : {}),
+    ...(parsedSchedule === null ? {} : { scheduleDigest: parsedSchedule.digest }),
     startedAt: pipeline.now,
     finishedAt: pipeline.now,
   });
