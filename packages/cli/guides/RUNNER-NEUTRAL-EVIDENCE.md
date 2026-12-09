@@ -37,7 +37,13 @@ under the supervised run and the same test becomes real evidence.
 - **Enumerate**: the configured suite argv with `--collect-only -q`. The
   expected set is the collection result, before anything runs.
 - **Tag**: the plugin opens a witness session per test and routes the
-  test's `httpx` client through that test's session proxy origin.
+  test's `httpx` client through that test's session proxy origin. An
+  autouse fixture resolves the session for EVERY wired test at setup,
+  not only tests that use `gateforge_session`/`gateforge_http` — a
+  test that drives no proxied traffic still owns its session from the
+  start, so a sibling's leftover thread or timer cannot claim it
+  unnoticed: the second claim meets the owner's resolve, is refused
+  409, and seals the session `credential-contested`.
 - **Read**: strict JUnit XML. A case without its file attribute is never
   attributed to a test, and a duplicated case (a rerun) is reported as a
   runner-assisted retry.
@@ -54,9 +60,16 @@ under the supervised run and the same test becomes real evidence.
 - **Enumerate**: the project's own `vitest list --run --json`, so the
   expected set comes from the runner that will execute it.
 - **Tag**: the pack's reporter spools the same lifecycle events the
-  Playwright reporter writes, and the in-test helper resolves the
-  supervisor session for the RUNNING test and rewrites supertest traffic
-  onto that session's proxy origin.
+  Playwright reporter writes and adds a per-test setup file to every
+  project, so EVERY wired test starts its own supervisor-session
+  resolve before its body (`beforeEach` starts it, `afterEach` joins
+  the same in-flight promise — one resolve per test). The in-test
+  helper resolves (or joins that resolve) and rewrites supertest
+  traffic onto that session's proxy origin. A test that drives no
+  proxied traffic still owns its session from the start, so a
+  sibling's leftover timer cannot claim it unnoticed: the second claim
+  meets the owner's resolve, is refused 409, and seals the session
+  `credential-contested`.
 - **Read**: the jest-compatible JSON report, strictly. A row with no
   file/title identity is never attributed, and the reporter's flags
   document surfaces `test.retry` attempts (required retries are zero).
