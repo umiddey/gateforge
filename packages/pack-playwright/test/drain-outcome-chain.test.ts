@@ -197,6 +197,48 @@ describe('supervisor drain: outcome chains off the session-open critical path', 
     }
   });
 
+  it('frees the worker slot on a passed outcome end with no worker-side end, as Playwright and Cypress send it', async () => {
+    const started = startDrain();
+    try {
+      // Runners whose outcome end IS the lifecycle end (Playwright's
+      // reporter, Cypress's plugin) write NO worker-side end: the
+      // passed outcome end arrives while the worker's slot is still
+      // OPEN. The slot must free at that end anyway: behind the inline
+      // drain, the next begin waited in pendingByWorker through the
+      // whole finalize, and its 5 s session wait expired ("No
+      // supervisor-issued witness session") although nothing is wrong
+      // with it.
+      appendSpoolEvent(
+        started.spoolFile,
+        event({ kind: 'testBegin', testId: 'A', claims: ['res:contract'] }),
+      );
+      appendSpoolEvent(
+        started.spoolFile,
+        event({ kind: 'testEnd', testId: 'A', outcome: 'passed', attempt: 1 }),
+      );
+      appendSpoolEvent(started.spoolFile, event({ kind: 'testBegin', testId: 'B' }));
+
+      // A's finalize starts and blocks on the gate.
+      await vi.waitFor(() => expect(harness.calls).toContain('finalize:A'), { timeout: 5_000 });
+      // The gate is still closed, so A's finalize has NOT resolved: B's
+      // open must happen anyway.
+      await vi.waitFor(() => expect(harness.calls).toContain('open:B'), { timeout: 2_000 });
+      // Release precedes B's open; B's open precedes A's seal; finalize
+      // precedes the seal.
+      harness.gateA?.open();
+      const stopped = await started.drain.stop();
+      const indexOf = (call: string): number => harness.calls.indexOf(call);
+      expect(indexOf('release:A')).toBeGreaterThanOrEqual(0);
+      expect(indexOf('release:A')).toBeLessThan(indexOf('open:B'));
+      expect(indexOf('open:B')).toBeLessThan(indexOf('close:A'));
+      expect(indexOf('finalize:A')).toBeLessThan(indexOf('close:A'));
+      // stop() awaited the chain; the release path recorded no conflict.
+      expect(stopped.conflicts).toEqual([]);
+    } finally {
+      await started.dispose();
+    }
+  });
+
   it('never finalizes a failed outcome and still seals it', async () => {
     const started = startDrain();
     try {

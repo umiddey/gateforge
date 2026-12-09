@@ -57,6 +57,7 @@ RUN_ID_ENV = "GATEFORGE_RUN_ID"
 APP_BASE_URL_ENV = "GATEFORGE_APP_BASE_URL"
 
 RUN_HEADER = "x-gateforge-run"
+SESSION_PROXY_TOKEN_HEADER = "x-gateforge-session-token"
 CLAIM_INJECTIONS_FILE = "claim-injections.json"
 
 SESSION_RESOLVE_TIMEOUT_SECONDS = 5.0
@@ -185,7 +186,11 @@ def _resolve_session(test_id, worker_index):
     Polls ``POST /sessions/resolve`` briefly: the drain opens the
     session asynchronously after the ``testBegin`` spool event lands.
     Only an OPEN supervisor session answers; a never-opened or sealed
-    session 404s and keeps polling until the bound.
+    session 404s and keeps polling until the bound. A registered
+    session whose before-snapshots are still running answers 202
+    ``{"pending": true}`` with no credential — the poll keeps going and
+    the bound restarts, so it counts only time with no session
+    registered (plan 20261208_0505 P3g).
 
     Args:
         test_id: the runner test id the spool event carried.
@@ -200,6 +205,10 @@ def _resolve_session(test_id, worker_index):
             fail closed, never a silently unwitnessed "pass".
     """
     request = json.dumps({"testId": test_id, "workerIndex": worker_index}).encode("utf-8")
+    # The window counts only time with NO session registered: a 202
+    # ``{"pending": true}`` answer restarts it (plan 20261208_0505 P3g)
+    # — the snapshot's length is the consumer adapters' decision, never
+    # a number Gateforge guesses.
     deadline = time.monotonic() + SESSION_RESOLVE_TIMEOUT_SECONDS
     last_detail = "no answer"
     while time.monotonic() < deadline:
@@ -212,6 +221,9 @@ def _resolve_session(test_id, worker_index):
         try:
             with urllib.request.urlopen(call, timeout=5) as response:
                 body = json.loads(response.read().decode("utf-8"))
+            if isinstance(body, dict) and body.get("pending") is True:
+                deadline = time.monotonic() + SESSION_RESOLVE_TIMEOUT_SECONDS
+                continue
             if isinstance(body, dict) and body.get("sessionId"):
                 return body
             last_detail = "malformed resolve response"
@@ -278,6 +290,7 @@ def _proxied_client(session):
         """Rewrites app-origin requests onto the session proxy origin."""
 
         def handle_request(self, request):
+            rewritten = False
             if (
                 app is not None
                 and request.url.host == app.hostname
@@ -285,6 +298,21 @@ def _proxied_client(session):
                 == (app.port or (443 if app.scheme == "https" else 80))
             ):
                 request.url = request.url.copy_with(host=proxy.hostname, port=proxy.port)
+                rewritten = True
+            # The session proxy refuses any request without that
+            # session's token (handed out once by the resolve): every
+            # request it will forward — a rewritten app-origin hop, or
+            # one addressed directly at the proxy (base_url = proxy_url)
+            # — presents the credential. A stale header is dropped first
+            # so a caller cannot smuggle a wrong token past the check.
+            if rewritten or (
+                request.url.host == proxy.hostname
+                and (request.url.port or 80) == (proxy.port or 80)
+            ):
+                stale = [key for key in request.headers if key.lower() == SESSION_PROXY_TOKEN_HEADER]
+                for key in stale:
+                    del request.headers[key]
+                request.headers[SESSION_PROXY_TOKEN_HEADER] = session.session_token
             return inner.handle_request(request)
 
     base_url = session.app_base_url or session.proxy_url

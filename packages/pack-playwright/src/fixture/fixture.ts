@@ -22,11 +22,11 @@ import { chromium, firefox, webkit, request as playwrightRequest } from 'playwri
 import type { Page, TestInfo } from 'playwright/test';
 import { createServer as createTcpServer } from 'node:net';
 import { once } from 'node:events';
-import type { APIRequestContext, Browser, BrowserContext, CDPSession, Route } from 'playwright/test';
+import type { APIRequestContext, Browser, BrowserContext, CDPSession, Response, Route } from 'playwright/test';
 
 import { expect, test as base } from './consumer-runner.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ENV_WITNESS_URL } from '../constants.js';
+import { ENV_WITNESS_URL, SESSION_PROXY_REFUSAL_HEADER, SESSION_PROXY_TOKEN_HEADER } from '../constants.js';
 import {
   createEvidence,
   type EvidenceApi,
@@ -99,9 +99,19 @@ async function resolveSessionBounded(
   workerIndex: number,
   timeoutMs: number,
 ): Promise<SessionCredential | null> {
-  const deadline = Date.now() + timeoutMs;
+  // The window counts only time with NO session registered (plan
+  // 20261208_0505 P3g): a `202 {pending: true}` answer means the
+  // session IS registered and its before-snapshot is still running, so
+  // it restarts the window — the snapshot's length is the consumer's
+  // adapters' decision, never a number this fixture guesses.
+  let deadline = Date.now() + timeoutMs;
   let session = await witness.resolveSession({ testId, workerIndex });
-  while (session === null && Date.now() < deadline) {
+  while (session === null || 'pending' in session) {
+    if (session === null) {
+      if (Date.now() >= deadline) return null;
+    } else {
+      deadline = Date.now() + timeoutMs;
+    }
     await delay(100);
     session = await witness.resolveSession({ testId, workerIndex });
   }
@@ -328,6 +338,8 @@ interface SessionProxyRoute {
   appOrigin: URL;
   /** The session's per-session proxy for exactly that origin. */
   sessionOrigin: URL;
+  /** The session credential every request to that proxy must present. */
+  sessionToken: string;
 }
 
 /**
@@ -355,6 +367,8 @@ interface SessionProxyRoute {
  *   page: Playwright page used by the current test.
  *   appBaseURL: the primary app origin from the operator.
  *   sessionProxyURL: that origin's dedicated session-proxy origin.
+ *   sessionToken: that session's credential — the proxy refuses any
+ *     request that does not present it.
  *   onUnroutedOrigin: optional sink for unrouted same-host origins.
  *   initiatorForRequest: optional UI-vs-test-code classifier.
  *   additionalProxies: the DECLARED further origins and their proxies
@@ -364,13 +378,26 @@ export async function routePageThroughSessionProxy(
   page: Page,
   appBaseURL: string,
   sessionProxyURL: string,
+  sessionToken: string,
   onUnroutedOrigin?: (origin: string) => void,
   initiatorForRequest?: (method: string, url: string) => Promise<'page' | 'test-code' | 'unknown'>,
   additionalProxies: readonly { appOrigin: string; proxyUrl: string }[] = [],
 ): Promise<void> {
-  const routes = sessionProxyRoutes(appBaseURL, sessionProxyURL, additionalProxies);
+  if (typeof sessionToken !== 'string' || sessionToken === '') {
+    // A caller still on the 0.25 signature passes a function or undefined
+    // here; tagging that as a header value would seal the session. Fail
+    // at the CALL, naming the migration.
+    throw new TypeError(
+      'routePageThroughSessionProxy: the 4th argument is now the session token (0.26.0); pass session.sessionToken ' +
+        'from the session whose proxyUrl you pass',
+    );
+  }
+  const routes = sessionProxyRoutes(appBaseURL, sessionProxyURL, sessionToken, additionalProxies);
   if (routes.length === 0) return;
 
+  // A refusal the page can see fails the test at once (route.fallback()
+  // skipped by a test's route.continue(), an unrouted page, ...).
+  page.on('response', sessionProxyRefusalListener(routes, (reason) => page.close({ reason })));
   await page.route('**/*', sessionProxyRoute(routes, onUnroutedOrigin, initiatorForRequest));
 }
 
@@ -396,6 +423,7 @@ export async function routePageThroughSessionProxy(
 function sessionProxyRoutes(
   appBaseURL: string | null,
   sessionProxyURL: string | null,
+  sessionToken: string,
   additionalProxies: readonly { appOrigin: string; proxyUrl: string }[],
 ): SessionProxyRoute[] {
   const candidates: Array<{ appOrigin: string; proxyUrl: string }> = [
@@ -416,7 +444,7 @@ function sessionProxyRoutes(
     }
     if (appOrigin.origin === sessionOrigin.origin || seen.has(appOrigin.origin)) continue;
     seen.add(appOrigin.origin);
-    routes.push({ appOrigin, sessionOrigin });
+    routes.push({ appOrigin, sessionOrigin, sessionToken });
   }
   return routes;
 }
@@ -430,6 +458,17 @@ function sessionProxyRoute(
     const requestURL = new URL(route.request().url());
     const routed = routes.find((entry) => requestURL.origin === entry.appOrigin.origin);
     if (routed === undefined) {
+      // A page left ON the proxy origin (a relative redirect never moved
+      // it back to the app origin) is still this session's own channel:
+      // it must present the session credential or the proxy refuses it.
+      // Tagged and fallen through — never reported as an unrouted origin.
+      const sameSession = routes.find((entry) => requestURL.origin === entry.sessionOrigin.origin);
+      if (sameSession !== undefined) {
+        await route.fallback({
+          headers: { ...route.request().headers(), [SESSION_PROXY_TOKEN_HEADER]: sameSession.sessionToken },
+        });
+        return;
+      }
       if (onUnroutedOrigin !== undefined && isAppHostOrigin(requestURL, routes)) {
         onUnroutedOrigin(requestURL.origin);
       }
@@ -442,11 +481,56 @@ function sessionProxyRoute(
     const headers: Record<string, string> = {
       ...route.request().headers(),
       'x-gateforge-resource-type': route.request().resourceType(),
+      [SESSION_PROXY_TOKEN_HEADER]: routed.sessionToken,
     };
     if (initiator === 'test-code') headers['x-gateforge-initiator'] = 'test-code';
     // Yield to consumer context routes while carrying the session rewrite.
     // continue() would skip their stubs and change the test's response.
     await route.fallback({ url: requestURL.href, headers });
+  };
+}
+
+/** A Playwright `response` listener built by {@link sessionProxyRefusalListener}. */
+type SessionProxyRefusalListener = (response: Response) => void;
+
+/**
+ * The fail-fast response listener: a session proxy's OWN 403 carries
+ * SESSION_PROXY_REFUSAL_HEADER, and nothing else does (the proxy strips
+ * that header from every forwarded app response; an app 403 passes
+ * through untouched). A response carrying it means this session is
+ * sealed `credential-contested` and the test cannot pass, so `close`
+ * runs ONCE with a reason that names the fix — the pending Playwright
+ * action rejects with it instead of the test hanging to its timeout.
+ *
+ * Args:
+ *   routes: the session's routing table (only refusals from the
+ *     session's own proxy origins react).
+ *   close: the ORIGINAL close (context.close/page.close), never a
+ *     wrapper that flushes evidence for a sealed session.
+ *
+ * Returns:
+ *   SessionProxyRefusalListener: for `context.on('response', …)` or
+ *   `page.on('response', …)`.
+ */
+function sessionProxyRefusalListener(
+  routes: readonly SessionProxyRoute[],
+  close: (reason: string) => Promise<void>,
+): SessionProxyRefusalListener {
+  let closed = false;
+  return (response) => {
+    if (closed) return;
+    const refused = response.headers()[SESSION_PROXY_REFUSAL_HEADER];
+    if (refused === undefined) return;
+    const url = new URL(response.url());
+    if (!routes.some((entry) => url.origin === entry.sessionOrigin.origin)) return;
+    closed = true;
+    // One line, within the CLI's MAX_STREAM_TEXT: the failure line carries
+    // the refused request, the cause, the seal, and the fix — so the
+    // test's output names route.fallback() before the cap truncates.
+    const reason =
+      `Gateforge session proxy refused ${response.request().method()} ${url.pathname}: no session token, session ` +
+      'sealed credential-contested; pass it on with route.fallback(), not route.continue().';
+    void close(reason).catch(() => undefined);
   };
 }
 
@@ -609,7 +693,7 @@ const extended = browserRunner.extend<EvidenceFixtures>({
         ? null
         : [new URL(appBaseURL), ...additionalProxies.map((entry) => new URL(entry.appOrigin))];
     const appOriginPrefixes = appOrigins === null ? null : appOrigins.map((origin) => `${origin.origin}/`);
-    const routes = sessionProxyRoutes(appBaseURL ?? null, session.proxyUrl, additionalProxies);
+    const routes = sessionProxyRoutes(appBaseURL ?? null, session.proxyUrl, session.sessionToken, additionalProxies);
     let pageObserverRegistered = false;
     const debuggingPort = browserDebuggingPorts.get(browser);
     // Authority cutover (0.13): the request carries ONLY session
@@ -667,6 +751,7 @@ const extended = browserRunner.extend<EvidenceFixtures>({
       route: BrowserContext['route'];
       close: BrowserContext['close'];
       listener: (page: Page) => void;
+      refusalListener: SessionProxyRefusalListener;
       popupRoute: (route: Route) => Promise<void>;
     }>();
     let active = true;
@@ -720,11 +805,39 @@ const extended = browserRunner.extend<EvidenceFixtures>({
       const contextRoute = context.route;
       const contextClose = context.close;
       const listener = (page: Page): void => { if (active) void preparePage(page); };
+      // The session proxy's own refusal fails the test NOW (the pending
+      // action rejects with the reason): close with the ORIGINAL close —
+      // not the wrapper below, which would flush the observer of a
+      // sealed session. A context listener also sees Chromium
+      // service-worker responses.
+      const refusalListener = sessionProxyRefusalListener(routes, (reason) => contextClose.call(context, { reason }));
       // Playwright cannot page-route a popup's initial navigation. A
       // context guard catches only requests that missed the page route;
       // normal page routes rewrite first and fall through untouched here.
+      // Service-worker requests never pass through a page route: this
+      // context route is the only router that sees them (Chromium only —
+      // Playwright routes no service-worker request in Firefox or
+      // WebKit), so it tags the session's OWN service-worker requests
+      // with the session credential and passes every other one on.
       const popupRoute = async (route: Route): Promise<void> => {
-        if (!active || initialPopupRoute === null || route.request().serviceWorker() !== null || !(appOriginPrefixes ?? []).some((prefix) => route.request().url().startsWith(prefix))) {
+        const request = route.request();
+        if (request.serviceWorker() !== null) {
+          const serviceWorkerURL = new URL(request.url());
+          const serviceWorkerSession = routes.find((entry) => serviceWorkerURL.origin === entry.sessionOrigin.origin);
+          if (serviceWorkerSession === undefined) {
+            await route.fallback();
+            return;
+          }
+          await route.fallback({
+            headers: { ...request.headers(), [SESSION_PROXY_TOKEN_HEADER]: serviceWorkerSession.sessionToken },
+          });
+          return;
+        }
+        const popupURL = request.url();
+        const routedPopup =
+          (appOriginPrefixes ?? []).some((prefix) => popupURL.startsWith(prefix)) ||
+          routes.some((entry) => popupURL.startsWith(`${entry.sessionOrigin.origin}/`));
+        if (!active || initialPopupRoute === null || !routedPopup) {
           await route.fallback();
           return;
         }
@@ -733,7 +846,7 @@ const extended = browserRunner.extend<EvidenceFixtures>({
         // the event-installed page route and its initiator tracking.
         await initialPopupRoute(route);
       };
-      contexts.set(context, { newPage, route: contextRoute, close: contextClose, listener, popupRoute });
+      contexts.set(context, { newPage, route: contextRoute, close: contextClose, listener, refusalListener, popupRoute });
       context.close = async (...args) => {
         // A popup can finish loading before its asynchronous CDP setup.
         // Complete that setup before the consumer destroys the context.
@@ -747,6 +860,7 @@ const extended = browserRunner.extend<EvidenceFixtures>({
         return page;
       };
       context.on('page', listener);
+      context.on('response', refusalListener);
       if (session.proxyUrl !== null) {
         await contextRoute.call(context, '**/*', popupRoute);
         context.route = async (...args) => {
@@ -790,6 +904,7 @@ const extended = browserRunner.extend<EvidenceFixtures>({
         context.route = hooks.route;
         context.close = hooks.close;
         context.off('page', hooks.listener);
+        context.off('response', hooks.refusalListener);
       }
       for (const [page, close] of pageClosers) page.close = close;
       try {
@@ -823,10 +938,11 @@ const extended = browserRunner.extend<EvidenceFixtures>({
     if (session.proxyUrl === null) {
       throw new Error(`${INFRA_FAILURE_MARKER}No session proxy for ${testInfo.testId}.`);
     }
+    const proxyUrl = session.proxyUrl;
     await use(wrapRequestContext(request, {
       ...(projectBaseURL(testInfo) === undefined ? {} : { baseURL: projectBaseURL(testInfo) }),
       ...(appBaseURL === undefined ? {} : { appBaseURL }),
-      sessionProxyUrl: async () => session.proxyUrl,
+      sessionProxy: async () => ({ proxyUrl, sessionToken: session.sessionToken }),
     }));
   },
   surface: async ({}, use): Promise<void> => {
@@ -943,7 +1059,7 @@ export const request = {
       ...(baseURL === undefined ? {} : { baseURL }),
       ...(appBaseURL === undefined ? {} : { appBaseURL }),
       ...(options.maxRedirects === undefined ? {} : { maxRedirects: options.maxRedirects }),
-      sessionProxyUrl: async () => {
+      sessionProxy: async () => {
         let current: TestInfo;
         try {
           current = base.info();
@@ -958,7 +1074,7 @@ export const request = {
         if (session === null || session.proxyUrl === null) {
           throw new Error(`${INFRA_FAILURE_MARKER}No supervisor-issued witness session proxy for ${owner.testId}.`);
         }
-        return session.proxyUrl;
+        return { proxyUrl: session.proxyUrl, sessionToken: session.sessionToken };
       },
     });
   },

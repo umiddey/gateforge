@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { BEHAVIOR_CASE_DOMAIN, RunManifestSchema, loadConfig, sha256Canonical, withTempRepo, fingerprint, type TempRepo } from '@gate-forge/core';
 import { PLUGIN_SOURCE, configYml, fixtureFingerprint, installFixture, runCli, stubPlaywrightFiles } from './helpers.js';
+import { installStrictFixture, operatorEnvironment } from './witnessed-run-fixture.js';
 import { trustedPolicyDigestForConfig } from '../src/execution.js';
 import { mintCompleteRunReceipt } from './gate-receipts.js';
 import { behaviorCaseAssignments } from '../src/commands/test-gates.js';
@@ -182,6 +183,38 @@ describe('gateforge test-gates', () => {
       expect(accounts?.recordIds).toEqual(['b'.repeat(64)]);
     });
   });
+  it('stops with the list error when a Playwright spec fails to load, before any test runs', async () => {
+    await withTempRepo({}, async (repo) => {
+      const marker = repo.path('healthy-ran');
+      installStrictFixture(repo, {
+        'specs/healthy.spec.js': [
+          "import { test } from '@gate-forge/pack-playwright';",
+          "import { writeFileSync } from 'node:fs';",
+          "test('healthy', { annotation: { type: 'gateforge', description: 'tenant.accounts:crud:create' } }, async () => {",
+          `  writeFileSync(${JSON.stringify(marker)}, 'ran');`,
+          '});',
+          '',
+        ].join('\n'),
+        'specs/bad.spec.mjs': [
+          '// Intentional: a module that cannot load makes Playwright list fail.',
+          "await import('./does-not-exist.mjs');",
+          "import { test } from '@gate-forge/pack-playwright';",
+          "test('bad', () => {});",
+          '',
+        ].join('\n'),
+      });
+      repo.commitFiles({}, 'base');
+      const operator = operatorEnvironment();
+
+      const result = await runCli(repo, ['test-gates', '--test', 'healthy', '--result-only', '--format', 'json'], operator.env);
+
+      expect(result.code, result.stderr).toBe(2);
+      expect(result.stderr).toContain('playwright test --list failed');
+      expect(result.stderr).toContain('does-not-exist');
+      expect(result.stderr).not.toContain('[gateforge:infra]');
+      expect(existsSync(marker)).toBe(false);
+    });
+  }, 120_000);
   it('refuses to execute when wired registration differs from scrubbed discovery', async () => {
     await withTempRepo({}, async (repo) => {
       installFixture(repo);

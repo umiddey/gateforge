@@ -172,8 +172,22 @@ trustedInternalEntryPoints: []
 internalRules: []
 `;
 
-/** Reviewed evidence adapter for tenant.accounts (the witness binds it). */
-const ADAPTER = `export default {
+/**
+ * Reviewed evidence adapter for tenant.accounts (the witness binds it).
+ * The list delay (plan 20261208_0505 P3g/P3h) is a literal in the
+ * generated module, not an env read: the runner e2e runs the CLI
+ * IN-PROCESS (`runCli`), whose `io.env` never reaches `process.env` —
+ * and the witness child inherits `process.env` — so an env-var delay
+ * would silently never apply. EVERY list waits (plan P3h): the
+ * session-open before-snapshot AND the create claim's after-list at
+ * finalize both take the delay, so the run waits through witness work
+ * whose length the consumer decides — the pending-aware open survives
+ * the slow snapshot (P3g) and the beat-refreshed finalize survives the
+ * slow after-list (P3h).
+ */
+function adapterSource(listDelayMs: number): string {
+  return `const delayMs = ${JSON.stringify(listDelayMs)};
+export default {
   async read(ctx, id) {
     const res = await ctx.get('/api/accounts/' + encodeURIComponent(String(id)));
     if (res.status === 404) return null;
@@ -181,6 +195,13 @@ const ADAPTER = `export default {
     return res.json();
   },
   async list(ctx) {
+    // Deliberate real-timer wait (plan 20261208_0505 P3g/P3h): the delay IS
+    // the awaited condition — the before-snapshot and the finalize
+    // after-list must each take this long, which deterministic timers
+    // cannot produce inside the witness process (rule exception, named).
+    if (delayMs > 0) {
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, delayMs));
+    }
     const res = await ctx.get('/api/accounts');
     if (res.status !== 200) throw new Error('adapter list failed: HTTP ' + res.status);
     const body = await res.json();
@@ -200,6 +221,10 @@ const ADAPTER = `export default {
   },
 };
 `;
+}
+
+/** The shared fast adapter (no list delay): every repo installs it unless overridden. */
+const ADAPTER = adapterSource(0);
 
 /**
  * The example backend (plain node http; the surface the observe adapter
@@ -656,6 +681,63 @@ function runnerFailures(repo: TempRepo): string {
 }
 
 describe('vitest+supertest through the real CLI', () => {
+  it('refuses --workers above 1 and --schedule for runner vitest, sealing neither', async () => {
+    const keyFile = provisionKeyRing();
+    await withTempRepo({}, async (repo) => {
+      installRepo(
+        repo,
+        'vitest',
+        `${gateforgeYml('vitest')}runtime: .gateforge/runtime.yml\n`,
+        {
+          'app.cjs': APP,
+          'vitest.config.mjs': VITEST_CONFIG,
+          'tests/green.test.mjs': VITEST_GREEN,
+        },
+        testMapYml('vitest', 'tests/green.test.mjs', ['creates account through the session proxy']),
+      );
+      repo.writeFiles({ '.gateforge/runtime.yml': 'schemaVersion: 1\nworkers: 2\n' });
+      linkVitestModules(repo);
+      repo.git(['add', '-A']);
+      repo.git(['commit', '--no-gpg-sign', '--quiet', '-m', 'vitest runner fixture']);
+      repo.writeFiles({ 'src/accounts.js': '// fixture source: the accounts resource lives here.\n// change: audited.\n' });
+      const port = await freePort();
+      const appUrl = await startApp(port, repo.root);
+      try {
+        const env = operatorEnv(repo, keyFile, appUrl);
+
+        // `--workers` shapes the Playwright execution only; runner vitest
+        // would still seal `workers` for a run that never used it.
+        const workersRun = await runCli(repo, ['test-gates', '--changed', '--workers', '2', '--format', 'json'], env);
+        expect(workersRun.code).toBe(2);
+        expect(workersRun.stderr).toContain('runner playwright');
+        expect(workersRun.stderr).toContain('vitest');
+        expect(workersRun.stderr).toContain('--workers 2');
+        expect(existsSync(repo.path('.gateforge/test-gates/execution-result.json'))).toBe(false);
+
+        // A VALID schedule file (it parses; parseScheduleFile runs before
+        // the runner check) is refused by the same check, same reason.
+        repo.writeFiles({
+          '.gateforge/schedule.json': `${JSON.stringify(
+            { schemaVersion: 1, waves: [{ groups: [['tests/green.test.mjs']] }] },
+            null,
+            2,
+          )}\n`,
+        });
+        const scheduleRun = await runCli(
+          repo,
+          ['test-gates', '--changed', '--schedule', '.gateforge/schedule.json', '--format', 'json'],
+          env,
+        );
+        expect(scheduleRun.code).toBe(2);
+        expect(scheduleRun.stderr).toContain('runner playwright');
+        expect(scheduleRun.stderr).toContain('vitest');
+        expect(scheduleRun.stderr).toContain('--schedule');
+        expect(existsSync(repo.path('.gateforge/test-gates/execution-result.json'))).toBe(false);
+      } finally {
+        CHILDREN.splice(0).forEach((child) => child.kill('SIGKILL'));
+      }
+    });
+  }, 120_000);
   it('seals a receipt for the observed create and refuses to credit a bypassed request', async () => {
     const keyFile = provisionKeyRing();
     await withTempRepo({}, async (repo) => {
@@ -667,6 +749,10 @@ describe('vitest+supertest through the real CLI', () => {
           'app.cjs': APP,
           'vitest.config.mjs': VITEST_CONFIG,
           'tests/green.test.mjs': VITEST_GREEN,
+          // The green run's adapter lists for 11 s (plan 20261208_0505
+          // P3g): the session's before-snapshot runs past the 5 s open
+          // budget and the run must still seal its receipt.
+          '.gateforge/adapters/tenant.accounts.mjs': adapterSource(11_000),
         },
         testMapYml('vitest', 'tests/green.test.mjs', ['creates account through the session proxy']),
       );
@@ -824,6 +910,10 @@ describe.skipIf(PYTHON === '')('pytest+httpx through the real CLI', () => {
         {
           'app.cjs': APP,
           'tests/test_green.py': PYTEST_GREEN,
+          // The green run's adapter lists for 11 s (plan 20261208_0505
+          // P3g): the session's before-snapshot runs past the 5 s open
+          // budget and the run must still seal its receipt.
+          '.gateforge/adapters/tenant.accounts.mjs': adapterSource(11_000),
         },
         testMapYml('pytest', 'tests/test_green.py', ['test_creates_account']),
       );
@@ -1006,6 +1096,10 @@ describe.skipIf(CYPRESS_BIN === '')('cypress through the real CLI', () => {
           'app.cjs': APP,
           'cypress.config.cjs': CYPRESS_CONFIG,
           'cypress/e2e/green.cy.js': CYPRESS_GREEN,
+          // The green run's adapter lists for 11 s (plan 20261208_0505
+          // P3g): above the 10 s Cypress resolve window, so only the
+          // pending-aware fix lets the run seal its receipt.
+          '.gateforge/adapters/tenant.accounts.mjs': adapterSource(11_000),
         },
         testMapYml('cypress', 'cypress/e2e/green.cy.js', ['accounts', 'creates account through the session proxy']),
       );

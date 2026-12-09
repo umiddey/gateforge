@@ -9,14 +9,16 @@
  * stored.
  *
  * Three gates:
- *  - an identical re-open while the first open's snapshots are still
- *    running returns the SAME sessionId and mints no second session
- *    (the previous "register only after the snapshots" fix minted a
- *    second session plus proxy there — the orphan-session regression
- *    Main's review flagged);
- *  - /sessions/resolve refuses a not-ready session exactly like an
- *    unknown one (404) — the before-state must exist before the test
- *    acts (the plan's Forbidden invariant);
+ *  - an identical re-open of a pending session answers `202 {pending:
+ *    true}` AT ONCE (plan 20261208_0505 P3g) and mints no second
+ *    session; once the snapshots are stored the same re-open answers
+ *    200 with the SAME session (the previous "register only after the
+ *    snapshots" fix minted a second session plus proxy there — the
+ *    orphan-session regression Main's review flagged);
+ *  - /sessions/resolve answers a not-ready session `202 {pending:
+ *    true}`, never a credential — the before-state must exist before
+ *    the test acts (the plan's Forbidden invariant), and the fixture's
+ *    bounded wait keeps polling on the pending answer;
  *  - a DIFFERENT test's open on the same worker while the bound
  *    session is still not ready unbinds that abandoned session and
  *    opens immediately: the abandoned session's credential never
@@ -32,7 +34,7 @@
  * timers cannot produce (rule exception, named per the test-timer
  * rule).
  */
-import { createServer, type Server } from 'node:http';
+import { createServer, request as httpRequest, type Server } from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -135,6 +137,14 @@ function sessionOf(body: unknown): { sessionId: string; sessionToken: string } {
   return { sessionId: candidate['sessionId'], sessionToken: candidate['sessionToken'] };
 }
 
+/** Narrows a session-view body to the proxy URL the test must not reach after a refusal. */
+function proxyUrlOf(body: unknown): string {
+  if (typeof body === 'object' && body !== null && 'proxyUrl' in body && typeof body.proxyUrl === 'string') {
+    return body.proxyUrl;
+  }
+  throw new Error(`no proxyUrl in answer: ${JSON.stringify(body)}`);
+}
+
 /** Narrows an execution-trace body to its per-session id lists. */
 function traceSessionIds(body: unknown): string[][] {
   if (typeof body !== 'object' || body === null || !('tests' in body)) {
@@ -186,11 +196,11 @@ async function openSession(witness: WitnessHandle, body: Record<string, unknown>
   });
 }
 
-async function resolveSession(witness: WitnessHandle, testId: string): Promise<Response> {
+async function resolveSession(witness: WitnessHandle, testId: string, workerIndex = 0): Promise<Response> {
   return fetch(`${witness.url}/sessions/resolve`, {
     method: 'POST',
     headers: supervisorHeaders(),
-    body: JSON.stringify({ testId, workerIndex: 0 }),
+    body: JSON.stringify({ testId, workerIndex }),
   });
 }
 
@@ -202,37 +212,36 @@ async function resolveSession(witness: WitnessHandle, testId: string): Promise<R
 const wait = (ms: number): Promise<void> => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 
 describe('session open registers at once but resolves only when ready (plan P4 rework)', () => {
-  it('answers a re-open of a pending session with the SAME session and mints no second one', async () => {
+  it('answers an identical re-open of a pending session 202 at once, then 200 with the SAME session once ready', async () => {
     const witness = await startReadyWitness();
     const openBody = { testId: 're-open-pending', workerIndex: 0, claims: [SLOW_CLAIM, FAST_CLAIM] };
     const firstPromise = openSession(witness, openBody);
     // The first open is now REGISTERED but its before-snapshots are
     // still running (1.5 s slow list). Give the registration a beat,
     // then re-open the identical (worker, testId) pair — the drain's
-    // transport-loss retry shape.
+    // poll shape (plan 20261208_0505 P3g).
     await wait(200);
-    const reOpenPromise = openSession(witness, openBody);
-    // The re-open must NOT answer while the first open's snapshots run:
-    // it awaits the SAME readiness, never mints a second session. The
-    // real-timer probe is the subject (an early answer is the failure).
-    const stillPending = await Promise.race([
-      reOpenPromise.then(() => 'answered' as const),
-      wait(200).then(() => 'pending' as const),
-    ]);
-    expect(stillPending).toBe('pending');
-    const [first, reOpen] = await Promise.all([firstPromise, reOpenPromise]);
+    const reOpen = await openSession(witness, openBody);
+    // The pending re-open answers AT ONCE with no credential: the
+    // drain keeps polling while the snapshots run.
+    expect(reOpen.status).toBe(202);
+    expect(await reOpen.json()).toEqual({ pending: true });
+    const first = await firstPromise;
     expect(first.status).toBe(200);
-    expect(reOpen.status).toBe(200);
     const firstSession = sessionOf(await first.json());
-    const reOpenedSession = sessionOf(await reOpen.json());
-    expect(reOpenedSession.sessionId).toBe(firstSession.sessionId);
-    expect(reOpenedSession.sessionToken).toBe(firstSession.sessionToken);
     // Exactly ONE session exists: without an expected set the trace
     // keys every session by its own id, so a second mint would appear
     // as a second test entry (and a second session proxy with it).
     const trace = await fetch(`${witness.url}/runs/execution-trace`, { headers: supervisorHeaders() });
     expect(trace.status).toBe(200);
     expect(traceSessionIds(await trace.json())).toEqual([[firstSession.sessionId]]);
+    // Once ready, the identical re-open answers 200 with that one
+    // session — still no second mint after the pending answer.
+    const reOpened = await openSession(witness, openBody);
+    expect(reOpened.status).toBe(200);
+    const reOpenedSession = sessionOf(await reOpened.json());
+    expect(reOpenedSession.sessionId).toBe(firstSession.sessionId);
+    expect(reOpenedSession.sessionToken).toBe(firstSession.sessionToken);
     // Now that it is ready, the worker's resolve hands out that one
     // session.
     const resolved = await resolveSession(witness, 're-open-pending');
@@ -240,7 +249,7 @@ describe('session open registers at once but resolves only when ready (plan P4 r
     expect(sessionOf(await resolved.json()).sessionId).toBe(firstSession.sessionId);
   });
 
-  it('refuses resolve for a not-ready session exactly like an unknown one', async () => {
+  it('answers resolve for a not-ready session 202 pending, then 200 once ready', async () => {
     const witness = await startReadyWitness();
     const openPromise = openSession(witness, {
       testId: 'resolve-gated',
@@ -248,12 +257,14 @@ describe('session open registers at once but resolves only when ready (plan P4 r
       claims: [SLOW_CLAIM, FAST_CLAIM],
     });
     // The session is registered but its before-state does not exist
-    // yet: resolve must not hand it out (404, the unknown-session
-    // answer) — the fixture's bounded wait keeps polling instead of
-    // acting against a half-open session.
+    // yet: resolve answers `202 {pending: true}` (plan 20261208_0505
+    // P3g) — still no credential, so a fixture can never act against a
+    // half-open session; its bounded wait keeps polling on the pending
+    // answer instead of acting.
     await wait(200);
     const pendingResolve = await resolveSession(witness, 'resolve-gated');
-    expect(pendingResolve.status).toBe(404);
+    expect(pendingResolve.status).toBe(202);
+    expect(await pendingResolve.json()).toEqual({ pending: true });
     const opened = await openPromise;
     expect(opened.status).toBe(200);
     const session = sessionOf(await opened.json());
@@ -368,5 +379,108 @@ describe('session open registers at once but resolves only when ready (plan P4 r
     const opened = await openPromise;
     expect(opened.status).toBe(200);
     expect(sessionOf(await opened.json()).sessionId).toBe(pendingId);
+  });
+
+  it('hands a session credential out once: a second resolve is refused, seals the session, and leaves its proxy shut', async () => {
+    const target = await startFingerprintTarget();
+    TARGETS.push(target);
+    const witness = await startWitness({
+      runId: RUN_ID,
+      token: RUN_BEARER,
+      verifierKey: VERIFIER_KEY,
+      proxyTarget: target.url,
+    });
+    WITNESSES.push(witness);
+    const opened = await openSession(witness, { testId: 'resolve-once', workerIndex: 0 });
+    expect(opened.status).toBe(200);
+    const session = sessionOf(await opened.json());
+    const first = await resolveSession(witness, 'resolve-once');
+    expect(first.status).toBe(200);
+    const proxyUrl = proxyUrlOf(await first.json());
+    // A second resolve (the thief's, after the victim's): the credential was
+    // already handed out, so the witness refuses it and seals the session.
+    const second = await resolveSession(witness, 'resolve-once');
+    expect(second.status).toBe(409);
+    // The contested session's proxy is closed: a request through it fails at
+    // the socket and never reaches the target.
+    await expect(fetch(`${proxyUrl}/refused`)).rejects.toThrow();
+    const close = await fetch(`${witness.url}/sessions/close`, {
+      method: 'POST',
+      headers: supervisorHeaders(),
+      body: JSON.stringify({ sessionId: session.sessionId, outcome: 'passed' }),
+    });
+    expect(close.status).toBe(200);
+    const trace = await fetch(`${witness.url}/runs/execution-trace`, { headers: supervisorHeaders() });
+    expect(trace.status).toBe(200);
+    expect(JSON.stringify(await trace.json())).toContain('credential-contested');
+  });
+
+  it('hands a session credential out once when a thief claims first: the victim second claim is refused and seals', async () => {
+    const target = await startFingerprintTarget();
+    TARGETS.push(target);
+    const witness = await startWitness({
+      runId: RUN_ID,
+      token: RUN_BEARER,
+      verifierKey: VERIFIER_KEY,
+      proxyTarget: target.url,
+    });
+    WITNESSES.push(witness);
+    const opened = await openSession(witness, { testId: 'victim-test', workerIndex: 1 });
+    expect(opened.status).toBe(200);
+    const session = sessionOf(await opened.json());
+    // Another test on worker 0 claims worker 1's pair first: it gets the credential.
+    const thief = await resolveSession(witness, 'victim-test', 1);
+    expect(thief.status).toBe(200);
+    const proxyUrl = proxyUrlOf(await thief.json());
+    // The victim's own resolve is the second claim: refused, and the session seals.
+    const victim = await resolveSession(witness, 'victim-test', 1);
+    expect(victim.status).toBe(409);
+    await expect(fetch(`${proxyUrl}/refused`)).rejects.toThrow();
+    const close = await fetch(`${witness.url}/sessions/close`, {
+      method: 'POST',
+      headers: supervisorHeaders(),
+      body: JSON.stringify({ sessionId: session.sessionId, outcome: 'passed' }),
+    });
+    expect(close.status).toBe(200);
+    const trace = await fetch(`${witness.url}/runs/execution-trace`, { headers: supervisorHeaders() });
+    expect(JSON.stringify(await trace.json())).toContain('credential-contested');
+  });
+
+  it('beats 102 Processing to verifier-keyed supervisor requests while snapshot work runs (plan 20261208_0505 P3h)', async () => {
+    const witness = await startReadyWitness();
+    // Raw node:http: undici's fetch hides 1xx answers, so the interim
+    // beats are observable only here. The slow before-snapshot list
+    // runs SLOW_MS (1 500 ms), past the first 1 000 ms beat. The
+    // real-timer wait IS the subject — the beat cadence is a wall-clock
+    // property of the witness's response stream, which deterministic
+    // timers cannot produce (rule exception, named).
+    const answer = await new Promise<{ status: number | undefined; beats: number }>(
+      (resolveAnswer, rejectAnswer) => {
+        // `information` is a ClientRequest event: the 1xx answers are
+        // parsed BEFORE the final response object exists, so the
+        // listener must ride the request, not the response.
+        let beats = 0;
+        const request = httpRequest(
+          `${witness.url}/sessions/open`,
+          { method: 'POST', headers: supervisorHeaders() },
+          (response) => {
+            const chunks: Buffer[] = [];
+            response.on('data', (chunk: Buffer) => chunks.push(chunk));
+            response.on('end', () => resolveAnswer({ status: response.statusCode, beats }));
+          },
+        );
+        request.on('information', (info: { statusCode?: number }) => {
+          if (info.statusCode === 102) beats += 1;
+        });
+        request.on('error', rejectAnswer);
+        request.end(
+          JSON.stringify({ testId: 'beats-while-snapshot', workerIndex: 0, claims: [SLOW_CLAIM, FAST_CLAIM] }),
+        );
+      },
+    );
+    expect(answer.status).toBe(200);
+    // At least one 102 beat reached the supervisor request before the
+    // final 200 (the snapshot round outlasted the beat period).
+    expect(answer.beats).toBeGreaterThanOrEqual(1);
   });
 });

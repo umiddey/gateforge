@@ -47,7 +47,7 @@ import { describe, expect, it, afterAll } from 'vitest';
 import { withTempRepo, type TempRepo } from '@gate-forge/core';
 import { startAttestationProxy, stripGateforgeAmbient } from '@gate-forge/pack-playwright';
 import { trustedPolicyDigestForConfig } from '../src/execution.js';
-import { loadConfigAt, VERIFIER_KEY_FILE_ENV } from '../src/commands/common.js';
+import { loadConfigAt } from '../src/commands/common.js';
 import {
   cleanupWitnessedFixture,
   FINGERPRINT,
@@ -60,9 +60,11 @@ import {
 const CLI_BIN = join(ROOT, 'packages/cli/bin/gateforge.js');
 /** The environment name every stress adapter reads its list delay from. */
 const DELAY_ENV = 'GATEFORGE_STRESS_LIST_DELAY_MS';
+/** The environment name every stress adapter reads its finalize read delay from. */
+const READ_DELAY_ENV = 'GATEFORGE_STRESS_READ_DELAY_MS';
 /** The per-resource delay env: each adapter reads its OWN resource's variable. */
-function delayEnv(resource: string): string {
-  return `${DELAY_ENV}_${resource.toUpperCase()}`;
+function delayEnv(base: string, resource: string): string {
+  return `${base}_${resource.toUpperCase()}`;
 }
 /** The observe resources the stress fixture declares. */
 const RESOURCES = ['accounts', 'orders', 'invoices'] as const;
@@ -87,11 +89,6 @@ interface GateReport {
 interface SupervisorTimingDocument {
   schemaVersion: number;
   paths: Array<{ path: string; count: number; maxMs: number; nearBudget: number; budgetMs: number }>;
-}
-
-interface FailuresDocument {
-  schemaVersion: number;
-  failures: Array<{ logicalKey: string; title: string; message: string; kind: 'infra' | 'test' }>;
 }
 
 /** One OS-assigned free loopback port. */
@@ -202,9 +199,14 @@ function adapterSource(resource: string): string {
 // list delay reads the resource's environment variable: the stress
 // suite slows the witness's own session-open snapshot on purpose (plan
 // 20261021_0030_gf_infra_visibility P4).
-const DELAY_MS = Number(process.env[${JSON.stringify(delayEnv(resource))}] ?? '0');
+const DELAY_MS = Number(process.env[${JSON.stringify(delayEnv(DELAY_ENV, resource))}] ?? '0');
+const READ_DELAY_MS = Number(process.env[${JSON.stringify(delayEnv(READ_DELAY_ENV, resource))}] ?? '0');
 export default {
   async read(ctx, id) {
+    // Deliberate real-timer wait: the finalize read delay under test
+    // (plan 20261208_0505_gf_sealed_multi_worker_test_gates P3f) also
+    // arrives from the environment.
+    if (READ_DELAY_MS > 0) await new Promise((resolveSleep) => setTimeout(resolveSleep, READ_DELAY_MS));
     const res = await ctx.get('/api/${resource}/' + encodeURIComponent(String(id)));
     if (res.status === 404) return null;
     if (res.status !== 200) throw new Error('adapter read failed: HTTP ' + res.status);
@@ -450,6 +452,8 @@ async function runStressCase(options: {
   titles: readonly string[];
   mappedTitles: ReadonlyArray<{ title: string; claims: readonly string[] }> | null;
   delays: Record<(typeof RESOURCES)[number], number>;
+  /** Optional per-resource finalize read delay (plan …P3f): each adapter's `read()` waits for it. */
+  readDelays?: Partial<Record<(typeof RESOURCES)[number], number>>;
   workers: number;
 }): Promise<{
   code: number | null;
@@ -475,7 +479,14 @@ async function runStressCase(options: {
       repo.git(['add', 'src/accounts.js']);
       const run = await runGates(repo, {
         ...keyEnv,
-        ...Object.fromEntries(RESOURCES.map((resource) => [delayEnv(resource), String(options.delays[resource])])),
+        ...Object.fromEntries(
+          RESOURCES.map((resource) => [delayEnv(DELAY_ENV, resource), String(options.delays[resource])]),
+        ),
+        ...(options.readDelays === undefined
+          ? {}
+          : Object.fromEntries(
+              RESOURCES.map((resource) => [delayEnv(READ_DELAY_ENV, resource), String(options.readDelays?.[resource] ?? 0)]),
+            )),
         GATEFORGE_APP_BASE_URL: proxy.url,
         GATEFORGE_TARGET_BASE_URL: proxy.url,
         GATEFORGE_TARGET_FINGERPRINT: FINGERPRINT,
@@ -543,66 +554,83 @@ describe('supervisor stress e2e through the real CLI (plan 20261021_0030_gf_infr
     expect(run.stderr, evidence).not.toMatch(/warning: \/sessions\/open/);
   });
 
-  it('fails the over-budget test as infra and the same-worker follower still opens (plan P4 rework)', { timeout: 240_000 }, async () => {
+  it('the slow-snapshot test and its same-worker follower both pass (plan 20261208_0505 P3g)', { timeout: 240_000 }, async () => {
     const slowTitle = 'slow adapter stalls the supervisor session';
     const followerTitle = 'next test on the same worker opens after the stall';
     const followerClaims = READ_CLAIMS.slice(1);
     const run = await runStressCase({
       titles: [slowTitle, followerTitle],
-      // The slow resource is claimed by the over-budget test ONLY: its
-      // snapshot round exceeds the 5 s budget, while the follower's own
-      // claims snapshot fast (plan P4 rework: the follower runs on the
-      // SAME worker, after the over-budget one — hence workers: 1).
+      // The slow resource is claimed by the slow-snapshot test ONLY: its
+      // list delay exceeds the 5 s open budget AND the drain's open plus
+      // one retry (~10 s), so a worker-only fix still fails here — the
+      // follower runs on the SAME worker right after it (workers: 1).
       mappedTitles: [
         { title: slowTitle, claims: READ_CLAIMS.slice(0, 1) },
         { title: followerTitle, claims: followerClaims },
       ],
-      delays: { accounts: 6_000, orders: 300, invoices: 300 },
+      delays: { accounts: 11_000, orders: 300, invoices: 300 },
       workers: 1,
     });
     const evidence = `stdout:\n${run.stdout}\nstderr:\n${run.stderr}`;
-    // The affected test fails and counts as INFRA on the finish line —
-    // never as a test failure — and the follower PASSES: the finish
-    // line counts exactly one failed (infra) test and one passed.
-    // Expectation updated by plan 20261021_0030_gf_infra_visibility P4
-    // rework: the second test was added to prove the abandoned-open
-    // recovery, so the line now also counts its pass.
-    expect(run.code, evidence).not.toBe(0);
-    expect(run.stderr, evidence).toContain('gateforge: run finished — 1 passed, 1 failed (1 infra, 0 test)');
-    // The follower was never 409-refused by the abandoned over-budget
-    // session and never lost its own session credential.
-    expect(run.stderr, evidence).not.toContain('already carries an open session');
-    expect(run.stderr, evidence).not.toContain(`No supervisor-issued witness session for ${followerTitle}`);
-    // The failure record carries the stable infra marker and kind —
-    // and belongs to the over-budget test ALONE: any follower failure
-    // (409 orphan refusal, missing session) is the regression this
-    // rework exists to prevent.
-    expect(run.failuresJson, evidence).not.toBeNull();
-    const failures = JSON.parse(run.failuresJson as string) as FailuresDocument;
-    expect(failures.schemaVersion, evidence).toBe(2);
-    expect(failures.failures, evidence).toHaveLength(1);
-    expect(failures.failures[0]?.kind, evidence).toBe('infra');
-    expect(failures.failures[0]?.message, evidence).toContain('[gateforge:infra]');
-    expect(failures.failures[0]?.logicalKey, evidence).toContain(slowTitle);
-    // The follower's own obligations are satisfied by its own session.
+    // The slow snapshot no longer fails anything: the drain re-opens
+    // while the witness reports the before-snapshot still running, and
+    // the fixture's resolve window only counts time with NO session
+    // registered (plan 20261208_0505 P3g). Both tests pass.
+    expect(run.code, evidence).toBe(0);
+    expect(run.report.summary?.blocking, evidence).toBe(0);
+    expect(run.stderr, evidence).toContain('gateforge: run finished — 2 passed, 0 failed (0 infra, 0 test)');
+    expect(run.stderr, evidence).not.toContain('No supervisor-issued witness session');
+    // Every observe obligation resolved: the slow list of the first
+    // test AND the follower's own claims.
     const satisfied = (run.report.verdicts ?? [])
       .filter((verdict) => verdict.verdict === 'satisfied')
       .map((verdict) => verdict.obligationId)
-      .sort();
-    expect(satisfied, evidence).toEqual([...followerClaims].sort());
-    // The near/over-budget warning names the path and its 5 s budget.
-    expect(run.stderr, evidence).toMatch(
-      /test-gates: warning: \/sessions\/open slowest \d+\.\d s of 5 s budget \(\d+ calls ≥ 80 %\)/,
-    );
-    // The timing summary counts exactly three opens: the over-budget
-    // call (recorded at its full budget), the drain's idempotent
-    // re-open recovery of it, and the follower's own open.
-    expect(run.supervisorTimingJson, evidence).not.toBeNull();
-    const timing = JSON.parse(run.supervisorTimingJson as string) as SupervisorTimingDocument;
-    const open = timing.paths.find((entry) => entry.path === '/sessions/open');
-    expect(open, evidence).toBeDefined();
-    expect(open?.count, evidence).toBe(3);
-    expect(open?.nearBudget, evidence).toBe(1);
-    expect(open?.maxMs, evidence).toBeGreaterThanOrEqual(5_000);
+      .toSorted();
+    expect(satisfied, evidence).toEqual([...READ_CLAIMS].toSorted());
+    // The near-budget warning may still print (the first open still
+    // aborts at its 5 s client budget and recovers through the re-open);
+    // asserted neither way (plan P3g).
+  });
+
+  it('opens the next same-worker test while a passed test finalize reads slowly (plan 20261208_0505 P3f)', { timeout: 240_000 }, async () => {
+    const slowFinalizeTitle = 'slow finalize reads its claims after passing';
+    const followerTitle = 'next test on the same worker opens during the finalize';
+    const run = await runStressCase({
+      titles: [slowFinalizeTitle, followerTitle],
+      // The slow resources are claimed by the slow-finalize test ONLY:
+      // its finalize makes one serial adapter read per claim (2 × 6 s
+      // ≈ 12 s, past P3f's 2 × 5 s per-claim budget but inside the
+      // beat-refreshed silence windows of P3h), while the follower's
+      // own claim snapshots through a slow LIST at open (≈ 3 s, inside
+      // its 5 s open budget) — hence workers: 1, the follower runs on
+      // the SAME worker right after the slow-finalize test.
+      mappedTitles: [
+        { title: slowFinalizeTitle, claims: READ_CLAIMS.slice(0, 2) },
+        { title: followerTitle, claims: READ_CLAIMS.slice(2) },
+      ],
+      delays: { accounts: 0, orders: 0, invoices: 3_000 },
+      readDelays: { accounts: 6_000, orders: 6_000, invoices: 0 },
+      workers: 1,
+    });
+    const evidence = `stdout:\n${run.stdout}\nstderr:\n${run.stderr}`;
+    // Fully green gate: the slow finalize resolved while the witness
+    // kept beating (each 6 s read sits past P3f's 5 s per-claim share,
+    // yet the silence windows stayed refreshed) OFF the worker path, so
+    // both tests passed with no abort and no lost session credential.
+    // Before P3h the finalize aborted at its fixed per-claim budget
+    // ("The operation was aborted") and the accounts/orders read claims
+    // stayed unsatisfied.
+    expect(run.code, evidence).toBe(0);
+    expect(run.report.summary?.blocking, evidence).toBe(0);
+    expect(run.stderr, evidence).toContain('gateforge: run finished — 2 passed, 0 failed (0 infra, 0 test)');
+    expect(run.stderr, evidence).not.toContain('The operation was aborted');
+    expect(run.stderr, evidence).not.toContain('No supervisor-issued witness session for');
+    // All three observe obligations resolved: the two slow reads of the
+    // first test AND the follower's slow-snapshot claim.
+    const satisfied = (run.report.verdicts ?? [])
+      .filter((verdict) => verdict.verdict === 'satisfied')
+      .map((verdict) => verdict.obligationId)
+      .toSorted();
+    expect(satisfied, evidence).toEqual([...READ_CLAIMS].toSorted());
   });
 });

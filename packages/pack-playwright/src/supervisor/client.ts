@@ -12,7 +12,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { performance } from 'node:perf_hooks';
-import { VERIFIER_HEADER, RUN_HEADER, DEFAULT_REQUEST_TIMEOUT_MS, ENGINE_PAGE_VISIT_BUDGET_MS } from '../constants.js';
+import { VERIFIER_HEADER, RUN_HEADER, DEFAULT_REQUEST_TIMEOUT_MS } from '../constants.js';
 import type {
   ExpectedSetRequest,
   ExpectedSetResponse,
@@ -30,6 +30,7 @@ import type {
   SessionCloseResponse,
   SessionOpenRequest,
   SessionOpenResponse,
+  SessionPendingResponse,
   SessionReleaseRequest,
   SessionReleaseResponse,
   TwinShapesResponse,
@@ -52,11 +53,11 @@ export interface SupervisorPathTiming {
   path: string;
   /** Every call attempted on the path, answered or not. */
   count: number;
-  /** The slowest call's wall-clock duration in milliseconds. */
+  /** The slowest call's longest SILENT stretch, in milliseconds. */
   maxMs: number;
-  /** How many calls took ≥ 80 % of their timeout (near-budget). */
+  /** How many calls stayed silent ≥ 80 % of their silence window. */
   nearBudget: number;
-  /** The timeout budget (ms) the calls ran under. */
+  /** The silence window (ms) the calls ran under. */
   budgetMs: number;
 }
 
@@ -68,7 +69,10 @@ export interface SupervisorPathTiming {
  *   token: the run token (outer auth gate).
  *   verifierKey: the witness verifier key (the supervisor capability;
  *     the tested suite never receives it).
- *   timeoutMs: per-call timeout.
+ *   timeoutMs: per-call SILENCE window — the longest the witness may
+ *     stay silent before the call aborts. Interim `102 Processing`
+ *     beats restart the window (plan 20261208_0505 P3h), so the
+ *     witness may work as long as it stays alive.
  */
 export class SupervisorClient {
   readonly url: string;
@@ -112,9 +116,12 @@ export class SupervisorClient {
   /**
    * POST /sessions/open (fix 3): opens one test session on the
    * supervisor's behalf (drained from the runner's lifecycle spool).
+   * A session whose before-snapshots are still running answers
+   * `SessionPendingResponse` (plan 20261208_0505 P3g): no credential —
+   * the caller polls with the identical re-open until it is ready.
    */
-  async openSession(request: SessionOpenRequest): Promise<SessionOpenResponse> {
-    return this.request<SessionOpenResponse>('/sessions/open', request);
+  async openSession(request: SessionOpenRequest): Promise<SessionOpenResponse | SessionPendingResponse> {
+    return this.request<SessionOpenResponse | SessionPendingResponse>('/sessions/open', request);
   }
 
   /**
@@ -168,11 +175,7 @@ export class SupervisorClient {
     return this.request<{
       visits: Array<{ routeId: string; visited?: boolean }>;
       sessionRejected?: { path: string; login: string; notVisited: number } | null;
-    }>(
-      '/runs/page-sweep',
-      request,
-      this.timeoutMs + request.pages.length * ENGINE_PAGE_VISIT_BUDGET_MS,
-    );
+    }>('/runs/page-sweep', request);
   }
 
   /**
@@ -180,7 +183,8 @@ export class SupervisorClient {
    * OPEN session's observe-declared claims against its own proxied
    * traffic plus independent adapter reads. Non-resolutions ride
    * `notes` — never satisfaction, never a throw beyond transport/
-   * auth failures.
+   * auth failures. The wait runs as long as the witness stays alive
+   * (interim beats; plan 20261208_0505 P3h) — no per-claim multiplier.
    */
   async finalizeObserve(request: ObserveFinalizeRequest): Promise<ObserveFinalizeResponse> {
     return this.request<ObserveFinalizeResponse>('/observe/finalize', request);
@@ -272,57 +276,71 @@ export class SupervisorClient {
       }));
   }
 
-  /** Folds one call's duration into the path's fixed-size tally. */
-  private recordTiming(path: string, durationMs: number, timeoutMs: number): void {
+  /** Folds one call's longest silent stretch into the path's fixed-size tally. */
+  private recordTiming(path: string, silentMs: number, timeoutMs: number): void {
     const timing = this.timingByPath.get(path);
     if (timing === undefined) {
       this.timingByPath.set(path, {
         count: 1,
-        maxMs: durationMs,
-        nearBudget: durationMs >= NEAR_BUDGET_FRACTION * timeoutMs ? 1 : 0,
+        maxMs: silentMs,
+        nearBudget: silentMs >= NEAR_BUDGET_FRACTION * timeoutMs ? 1 : 0,
         budgetMs: timeoutMs,
       });
       return;
     }
     timing.count += 1;
-    timing.maxMs = Math.max(timing.maxMs, durationMs);
+    timing.maxMs = Math.max(timing.maxMs, silentMs);
     timing.budgetMs = Math.max(timing.budgetMs, timeoutMs);
-    if (durationMs >= NEAR_BUDGET_FRACTION * timeoutMs) timing.nearBudget += 1;
+    if (silentMs >= NEAR_BUDGET_FRACTION * timeoutMs) timing.nearBudget += 1;
   }
 
   /**
    * One timed exchange: every supervisor→witness call funnels through
    * here (the POST helpers via `request`, the GET reads directly), so
-   * the per-path tally is recorded at this single chokepoint — and a
-   * timed-out call counts at its full budget (plan
-   * 20261021_0030_gf_infra_visibility, P3).
+   * the per-path tally is recorded at this single chokepoint. The tally
+   * records the call's longest SILENT stretch (plan 20261208_0505 P3h),
+   * not its total length: interim beats can keep a live call well past
+   * the window with no budget pressure behind it. A call that ends
+   * without an answer still counts at its full window — silence is
+   * exactly what the window bounds.
    */
   private async exchange(
     path: string,
     init: { method: 'GET' | 'POST'; timeoutMs: number; payload?: unknown },
   ): Promise<{ status: number; ok: boolean; bodyText: string }> {
-    const startedAtMs = performance.now();
+    let silentMs = init.timeoutMs;
     try {
-      return await this.exchangeOnce(path, init);
-    } finally {
-      this.recordTiming(path, performance.now() - startedAtMs, init.timeoutMs);
+      const response = await this.exchangeOnce(path, init, (measured) => {
+        silentMs = measured;
+      });
+      this.recordTiming(path, silentMs, init.timeoutMs);
+      return response;
+    } catch (error) {
+      this.recordTiming(path, silentMs, init.timeoutMs);
+      throw error;
     }
   }
 
   /**
    * One HTTP exchange with ONLY this client's deadline. node:http(S)
-   * `request` carries no timeout of its own, so `init.timeoutMs` — the
-   * computed budget — drives the AbortSignal and is the single
-   * deadline. The previous global fetch could not honour it: undici
-   * fixes headersTimeout/bodyTimeout at 300 000 ms regardless of any
-   * option or signal, so every supervisor call longer than five
-   * minutes (a page sweep past a handful of pages) died at exactly
-   * 300 s with "fetch failed". Resolves with status + body text;
-   * rejects on any transport failure (abort, connect, reset).
+   * `request` carries no timeout of its own, so `init.timeoutMs` drives
+   * an AbortSignal timer — and it bounds the longest SILENCE, not the
+   * call: every interim `102 Processing` answer the witness emits
+   * (WITNESS_HEARTBEAT_MS cadence) refreshes the timer, so a live
+   * witness is never aborted mid-work (plan 20261208_0505 P3h). The
+   * previous global fetch could not honour either shape: undici fixes
+   * headersTimeout/bodyTimeout at 300 000 ms regardless of any option
+   * or signal, hides 1xx answers from the caller, and every supervisor
+   * call longer than five minutes (a page sweep past a handful of
+   * pages) died at exactly 300 s with "fetch failed". Resolves with
+   * status + body text; rejects on any transport failure (abort,
+   * connect, reset). `onSilence` fires exactly once, just before
+   * settle, with the call's longest silent stretch for the tally.
    */
   private exchangeOnce(
     path: string,
     init: { method: 'GET' | 'POST'; timeoutMs: number; payload?: unknown },
+    onSilence: (silentMs: number) => void,
   ): Promise<{ status: number; ok: boolean; bodyText: string }> {
     const target = new URL(`${this.url}${path}`);
     const body = init.payload === undefined ? undefined : JSON.stringify(init.payload);
@@ -333,7 +351,19 @@ export class SupervisorClient {
     // Promise static is Node 22+ and every package pins node >=20.
     return new Promise((resolve, reject) => {
       const controller = new AbortController();
+      // A handle, not a bare abort closure: every interim beat calls
+      // `refresh()` to restart the silence window.
       const timer = setTimeout(() => controller.abort(), init.timeoutMs);
+      // Silence bookkeeping for the tally: the stretch from the call's
+      // start (or the last beat) to the next beat or the response end.
+      let lastProgressAtMs = performance.now();
+      let maxSilentMs = 0;
+      const noteProgress = (): void => {
+        const now = performance.now();
+        maxSilentMs = Math.max(maxSilentMs, now - lastProgressAtMs);
+        lastProgressAtMs = now;
+      };
+      const reportSilence = (): void => onSilence(maxSilentMs);
       // One options shape for both schemes: https.RequestOptions extends
       // http.RequestOptions with only optional TLS fields.
       const options: https.RequestOptions = { method: init.method, headers, signal: controller.signal };
@@ -341,10 +371,14 @@ export class SupervisorClient {
         const chunks: Buffer[] = [];
         response.on('data', (chunk: Buffer) => chunks.push(chunk));
         response.on('error', (error: Error) => {
+          noteProgress();
+          reportSilence();
           clearTimeout(timer);
           reject(error);
         });
         response.on('end', () => {
+          noteProgress();
+          reportSilence();
           clearTimeout(timer);
           const status = response.statusCode ?? 0;
           resolve({
@@ -357,7 +391,13 @@ export class SupervisorClient {
       const request = isHttps
         ? https.request(target, options, onResponse)
         : http.request(target, options, onResponse);
+      request.on('information', () => {
+        noteProgress();
+        timer.refresh();
+      });
       request.on('error', (error: Error) => {
+        noteProgress();
+        reportSilence();
         clearTimeout(timer);
         reject(error);
       });

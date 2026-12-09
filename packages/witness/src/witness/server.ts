@@ -18,8 +18,8 @@
  * | `POST /witness/pre-observation`   | run token + OPEN session credential     |
  * | `POST /witness/persistence`       | run token + OPEN session credential     |
  * | `POST /witness/http-observation`  | run token + OPEN session credential     |
- * | `POST /sessions/resolve`          | run token (worker proves its identity;  |
- * |                                   | answers only OPEN supervisor sessions)  |
+ * | `POST /sessions/resolve`          | run token (answers an OPEN session's    |
+ * |                                   | credential ONCE; a 2nd claim seals it)  |
  * | `POST /sessions/intervals/*`      | run token + OPEN session credential     |
  * | `POST /browser/surface`           | run token + OPEN session credential     |
  * | `POST /browser/action`            | run token + OPEN session credential     |
@@ -66,7 +66,8 @@
  *   authority supervision grades completeness from.
  * - `POST /sessions/resolve` — the worker-side fixture proves WHICH open
  *   session it runs under by the exact (workerIndex, testId) pair; only
- *   an open session answers, with the session credential.
+ *   an open session answers, and its credential goes out ONCE: a second
+ *   claim seals the session `credential-contested` and is refused 409.
  * - `POST /sessions/identity` — SESSION-AUTHENTICATED: the running
  *   test registers the login of the tenant it just created, for ITSELF
  *   and only while its own session is OPEN (`{sessionId, sessionToken,
@@ -172,7 +173,6 @@ import {
   type QueueObservation,
   type RecordOrigin,
   type TracedSession,
-  type TwinShape,
 } from '@gate-forge/core';
 import { canonicalOf } from '../json.js';
 import {
@@ -186,7 +186,10 @@ import {
   OBSERVED_KIND,
   PERSISTENCE_KIND,
   RUN_HEADER,
+  SESSION_PROXY_REFUSAL_HEADER,
+  SESSION_PROXY_TOKEN_HEADER,
   VERIFIER_HEADER,
+  WITNESS_HEARTBEAT_MS,
 } from '../constants.js';
 import { PageObserverRegistrationError, registerPageObserver, sweepPageVisits } from './page-observer-registration.js';
 import { AdapterRegistryError, loadAdapters, makeAdapterContext } from './adapter-registry.js';
@@ -208,11 +211,7 @@ import {
 // TYPE-ONLY (see witness/browser.ts): the structural page surface, with
 // no runtime Playwright dependency in this package.
 import type { Page } from 'playwright';
-import {
-  SURFACE_DESCRIPTOR_VERSION,
-  validateSurface,
-  type SurfaceDescriptor,
-} from '../surface.js';
+import { validateSurface, type SurfaceDescriptor } from '../surface.js';
 import type {
   AdapterContext,
   BehaviorCatalogRequest,
@@ -229,7 +228,6 @@ import type {
   CaseExecutionState,
   EvidenceAdapter,
   ExpectedSetRequest,
-  ExpectedSetResponse,
   ExecutionTraceResponse,
   IssuedRecord,
   ObserveCollection,
@@ -255,6 +253,7 @@ import type {
   SessionIdentity,
   SessionOpenRequest,
   SessionPageOriginReport,
+  SessionPendingResponse,
   SessionReleaseRequest,
   SessionResolveRequest,
   SessionPageObserverRequest,
@@ -1049,6 +1048,13 @@ async function closeProxyListeners(servers: Server[]): Promise<void> {
  * as an engine observation stamped with that session id and the
  * witness-monotonic completion tick.
  *
+ * A session port is a capability, not an open relay: it is a bare
+ * host:port with no identity of its own, so every request must present
+ * that session's token (`x-gateforge-session-token`, handed out once by
+ * `/sessions/resolve`). A request without it is refused 403 — never
+ * forwarded, recorded, or counted — and the session seals
+ * `credential-contested`, which blocks the run.
+ *
  * The proxy listens on EVERY loopback address that origin's hostname
  * resolved to, all on ONE port: a browser tries every resolved address,
  * but a Node-only client (Playwright's APIRequestContext) connects to the
@@ -1135,6 +1141,54 @@ async function startObservedProxy(
   // proxy: each loopback address gets its own Server
   // object, all serving the same exchanges.
   const proxyHandler = (req: IncomingMessage, res: ServerResponse): void => {
+    // A dedicated session port is a capability, not an open relay: the
+    // bare host:port carries no identity, so every request must present
+    // that session's token (handed out once by /sessions/resolve). A
+    // request without it is refused 403 — nothing is forwarded, recorded,
+    // or counted — and the session seals `credential-contested` (the
+    // traffic was not the owner's, so the run is incomplete). The refusal
+    // carries SESSION_PROXY_REFUSAL_HEADER so the fixture can fail the
+    // test at once (the header is stripped from every forwarded app
+    // response below, so only the proxy's own refusal carries it). A
+    // protocol upgrade is answered 501 and does NOT seal: the proxy never
+    // carried upgrades, so pre-0.26.0 the handshake simply failed and the
+    // app fell back (e.g. socket.io polling) without sealing anything.
+    // The shared proxy (sessionId null) stays unauthenticated: the run
+    // token gates it at HTTP level, and its traffic is unattributed by
+    // design.
+    if (sessionId !== null) {
+      const session = state.sessions.get(sessionId);
+      const presented = req.headers[SESSION_PROXY_TOKEN_HEADER];
+      const tokenOk =
+        session !== undefined &&
+        typeof presented === 'string' &&
+        timingSafeEqual(presented, session.token);
+      if (!tokenOk) {
+        req.resume();
+        if (req.headers.upgrade !== undefined) {
+          res.writeHead(501, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(canonicalOf({
+            error: 'session proxy: protocol upgrades (WebSocket) are not carried; nothing was forwarded',
+          }));
+          return;
+        }
+        // Write the head directly (sendJson sets only content-type): the
+        // marker header is what fail-fast listens for.
+        res.writeHead(403, {
+          'content-type': 'application/json; charset=utf-8',
+          [SESSION_PROXY_REFUSAL_HEADER]: 'session-token',
+        });
+        res.end(canonicalOf({
+          error:
+            'session proxy: missing or wrong session token (x-gateforge-session-token): drive the page with the ' +
+            'Gateforge page fixture or routePageThroughSessionProxy, and let test routes on this origin use route.fallback()',
+        }));
+        if (session !== undefined && session.status === 'open') {
+          void sealOpenSession(state, session, 'credential-contested');
+        }
+        return;
+      }
+    }
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
@@ -1322,7 +1376,11 @@ async function startObservedProxy(
           settleFlight();
         });
         upstream.on('error', settleFlight);
-        res.writeHead(status, upstream.headers);
+        // Only the proxy's OWN refusal may carry the marker header: an app
+        // response that presents it must not read as a Gateforge refusal.
+        const responseHeaders: OutgoingHttpHeaders = { ...upstream.headers };
+        delete responseHeaders[SESSION_PROXY_REFUSAL_HEADER];
+        res.writeHead(status, responseHeaders);
         upstream.pipe(res);
       };
       const forwardHeaders: OutgoingHttpHeaders = { ...req.headers, host: proxyTargetUrl.host };
@@ -2511,6 +2569,21 @@ async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
+  // Interim `102 Processing` beats for the waiting supervisor (plan
+  // 20261208_0505 P3h): witness work under a supervisor call runs
+  // consumer code whose length the consumer decides (adapter
+  // lists/reads, server probes, the page sweep). Only supervisor
+  // requests carry the verifier key — worker-side callers never see a
+  // beat, which their HTTP stacks could not absorb. The supervisor's
+  // client restarts its silence window on every beat, so a live
+  // witness never trips the window; a silent one still fails it.
+  let beats: NodeJS.Timeout | undefined;
+  if (req.headers[VERIFIER_HEADER] !== undefined) {
+    beats = setInterval(() => {
+      if (!res.headersSent) res.writeProcessing();
+    }, WITNESS_HEARTBEAT_MS);
+    res.on('close', () => clearInterval(beats));
+  }
   try {
     const token = req.headers[RUN_HEADER];
     if (typeof token !== 'string' || !timingSafeEqual(token, state.options.token)) {
@@ -2857,6 +2930,8 @@ async function handleRequest(
       500,
       { error: `witness internal error: ${error instanceof Error ? error.message : String(error)}` },
     );
+  } finally {
+    clearInterval(beats);
   }
 }
 
@@ -4081,24 +4156,19 @@ async function handleSessionOpen(
     if (open !== undefined && open.testId === testId) {
       // Idempotent re-open of the identical (worker, testId) session.
       // While the first open's before-snapshots are still running, the
-      // re-open awaits the SAME readiness instead of minting a second
-      // session + proxy (the drain's one retry on a transport failure
-      // — including the client timeout — depends on this staying a
-      // single session): one open per (worker, testId), one snapshot
-      // pass, no orphaned binding.
+      // re-open answers `202 {pending: true}` AT ONCE (plan
+      // 20261208_0505 P3g): the drain keeps polling while the snapshot
+      // round runs, and the hand-out stays once-only (resolve gates on
+      // readiness). A later identical re-open finds the session ready
+      // (200 below) or gone and opens afresh — a persistent proxy
+      // failure then fails again with 500. The FIRST open still awaits
+      // its own snapshots before answering, so the drain never sees a
+      // lifecycle end before the session is ready, and
+      // close/release/finalize keep awaiting the gate unchanged.
       if (open.snapshotReady !== null) {
-        await open.snapshotReady;
-        // The gate also settles when the session DIED unregistered (its
-        // proxy allocation failed, or a different test claimed this
-        // worker mid-round): re-check before answering and mirror the
-        // original open's failure — a 200 session view here would hand
-        // out a credential that can never work (plan P4 finish item 1).
-        if (state.sessions.get(open.sessionId) !== open) {
-          throw new HttpError(
-            500,
-            `session open failed: ${open.openFailure ?? 'the session was unregistered while its before-snapshots were still running'}`,
-          );
-        }
+        const pending: SessionPendingResponse = { pending: true };
+        sendJson(res, 202, pending);
+        return;
       }
       sendJson(res, 200, sessionView(state, open));
       return;
@@ -4187,14 +4257,17 @@ async function handleSessionOpen(
     testId,
     workerIndex,
     status: 'open',
+    resolved: false,
     snapshotReady,
     openedTick: (state.tick += 1),
     sealedTick: null,
     outcome: null,
     // Why the session died UNREGISTERED (plan P4 finish): the proxy
     // allocation failure message, or the abandonment reason when a
-    // different test claimed the worker mid-round. Null while alive; a
-    // re-open that waited on the gate answers with exactly this.
+    // different test claimed the worker mid-round. Null while alive;
+    // diagnostics only — since plan 20261208_0505 P3g a re-open never
+    // mirrors it (a pending re-open answers 202 at once, and a later
+    // one opens afresh and fails on its own allocation).
     openFailure: null,
     intervals: new Map(),
     // Filled below: the session's DEDICATED observation-proxy ports, one
@@ -4230,12 +4303,13 @@ async function handleSessionOpen(
   };
   // Registration happens IMMEDIATELY (plan 20261021_0030_gf_infra_
   // visibility P4 rework): an identical (worker, testId) re-open must
-  // find this session and await its readiness — minting a second
-  // session + proxy for the drain's one retry orphans the first binding
-  // and can 409 the worker's next test. The session is still NOT
-  // hand-out-able until its before-state exists: /sessions/resolve
-  // refuses a not-ready session exactly like an unknown one (404), so a
-  // fixture can never act against a half-open session.
+  // find this session and answer `202 {pending: true}` for it (plan
+  // 20261208_0505 P3g) — minting a second session + proxy for the
+  // drain's retries orphans the first binding and can 409 the worker's
+  // next test. The session is still NOT hand-out-able until its
+  // before-state exists: /sessions/resolve answers a not-ready session
+  // 202 pending (no credential), so a fixture can never act against a
+  // half-open session.
   state.sessions.set(sessionId, session);
   state.workerSessions.set(workerIndex, sessionId);
   try {
@@ -4254,11 +4328,12 @@ async function handleSessionOpen(
     // a session that no open can ever return, and fail the request as
     // before. Snapshots themselves never throw (a failing resource
     // stores its error snapshot), so this is proxy-allocation failure
-    // surface only. The readiness gate settles RESOLVED — never
-    // rejected: an unobserved rejection is an unhandledRejection — so a
-    // concurrent re-open awaiting it wakes into the unregistered
-    // re-check below and answers this same failure instead of hanging
-    // forever (plan P4 finish item 1).
+    // surface only. The readiness gate still settles RESOLVED — never
+    // rejected: an unobserved rejection is an unhandledRejection. Since
+    // plan 20261208_0505 P3g nothing awaits it (a concurrent identical
+    // re-open answers 202 pending at once, and a LATER re-open finds
+    // the session unregistered here and opens afresh), but the settle
+    // keeps the gate from leaking an unsettled promise.
     session.openFailure = error instanceof Error ? error.message : String(error);
     state.observeSnapshots.delete(sessionId);
     state.sessions.delete(sessionId);
@@ -4393,29 +4468,43 @@ async function handleSessionClose(
   }
 
   if (session.status === 'open') {
-    session.status = 'sealed';
-    session.sealedTick = (state.tick += 1);
-    session.outcome = typeof outcome === 'string' ? outcome : null;
-    sealPageObservationRecords(state, sessionId, session.outcome);
-    issueSessionExchangesRecord(state, session);
-    state.workerSessions.delete(session.workerIndex);
-    // Observe snapshots die with the session: finalize runs BEFORE seal
-    // (the drain finalizes a passed test, then seals), so anything left
-    // here belongs to a test that never finalized — unsealed evidence
-    // must not linger for a later call to consume.
-    state.observeSnapshots.delete(sessionId);
-    // The registered identity dies with the session: a later read has no
-    // credential of this session's to inherit, ever.
-    state.sessionIdentities.delete(session.sessionId);
-    state.sessionPageOrigins.delete(session.sessionId);
-    // The dedicated channel dies with the session: nothing can observe
-    // (or submit) through it afterwards. The engine browser context dies
-    // too — a sealed session's pages are never driven again.
-    await stopSessionProxy(session);
-    await stopPageObserver(state, sessionId);
-    await state.engineBrowser?.closeSession(session.sessionId);
+    await sealOpenSession(state, session, typeof outcome === 'string' ? outcome : null);
   }
   sendJson(res, 200, { sealed: true as const });
+}
+
+/**
+ * Seals an OPEN session with its outcome (plan P3c item 2). Close and
+ * resolve share these steps, so the seal cannot drift between the two
+ * paths. Stopping the session proxy here means every seal (including
+ * `credential-contested`) shuts its listeners.
+ */
+async function sealOpenSession(
+  state: WitnessState,
+  session: TestSession,
+  outcome: string | null,
+): Promise<void> {
+  session.status = 'sealed';
+  session.sealedTick = (state.tick += 1);
+  session.outcome = outcome;
+  sealPageObservationRecords(state, session.sessionId, session.outcome);
+  issueSessionExchangesRecord(state, session);
+  state.workerSessions.delete(session.workerIndex);
+  // Observe snapshots die with the session: finalize runs BEFORE seal
+  // (the drain finalizes a passed test, then seals), so anything left
+  // here belongs to a test that never finalized — unsealed evidence
+  // must not linger for a later call to consume.
+  state.observeSnapshots.delete(session.sessionId);
+  // The registered identity dies with the session: a later read has no
+  // credential of this session's to inherit, ever.
+  state.sessionIdentities.delete(session.sessionId);
+  state.sessionPageOrigins.delete(session.sessionId);
+  // The dedicated channel dies with the session: nothing can observe
+  // (or submit) through it afterwards. The engine browser context dies
+  // too — a sealed session's pages are never driven again.
+  await stopSessionProxy(session);
+  await stopPageObserver(state, session.sessionId);
+  await state.engineBrowser?.closeSession(session.sessionId);
 }
 
 /**
@@ -4656,7 +4745,9 @@ async function handleSessionRelease(
  * (workerIndex, testId) pair. Only an open session answers — a sealed
  * or never-opened session 404s — so the fixture can never obtain a
  * credential for a session the supervisor did not open for exactly this
- * test instance.
+ * test instance. The credential goes out ONCE (plan P3c): a second
+ * resolve for the same open session is a second claim on it, so the
+ * session seals `credential-contested` and that claim is refused 409.
  */
 async function handleSessionResolve(
   state: WitnessState,
@@ -4676,15 +4767,21 @@ async function handleSessionResolve(
   const sessionId = state.workerSessions.get(workerIndex);
   const session = sessionId === undefined ? undefined : state.sessions.get(sessionId);
   if (
-    session === undefined ||
-    session.status !== 'open' ||
-    session.testId !== testId ||
-    // Readiness gate (plan P4): a session whose before-snapshots are
-    // still running is handed out to NO ONE — the fixture polls and
-    // gets the same 404 shape an unknown session produces, until the
-    // snapshot pass stores the before-state.
+    session !== undefined &&
+    session.status === 'open' &&
+    session.testId === testId &&
+    // Pending gate (plan 20261208_0505 P3g): a REGISTERED session whose
+    // before-snapshots are still running answers `202 {pending: true}`
+    // — no credential, `resolved` stays false (the once-only hand-out
+    // below is unchanged) — so a resolver's bounded wait counts only
+    // time with NO session registered. Every other miss stays 404.
     session.snapshotReady !== null
   ) {
+    const pending: SessionPendingResponse = { pending: true };
+    sendJson(res, 202, pending);
+    return;
+  }
+  if (session === undefined || session.status !== 'open' || session.testId !== testId) {
     sendJson(res, 404, {
       error:
         `no open session for (workerIndex ${String(workerIndex)}, testId '${testId}'); the ` +
@@ -4693,6 +4790,14 @@ async function handleSessionResolve(
     });
     return;
   }
+  if (session.resolved) {
+    await sealOpenSession(state, session, 'credential-contested');
+    throw new HttpError(
+      409,
+      `session for (workerIndex ${String(workerIndex)}, testId '${testId}') already handed out its credential; sealed credential-contested`,
+    );
+  }
+  session.resolved = true;
   sendJson(res, 200, sessionView(state, session));
 }
 

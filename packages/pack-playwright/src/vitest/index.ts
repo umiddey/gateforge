@@ -40,6 +40,9 @@ const ENV_RUN_ID = 'GATEFORGE_RUN_ID';
 
 const RUN_HEADER = 'x-gateforge-run';
 
+/** Per-session credential header the session proxy requires (the same name the fixture sends). */
+const SESSION_PROXY_TOKEN_HEADER = 'x-gateforge-session-token';
+
 /**
  * How long a tagged call waits for the drain to open the session. The
  * wait starts AFTER the test spooled its own begin, so it bounds the
@@ -283,7 +286,11 @@ async function resolveCurrentSession(): Promise<SessionCredential> {
   // worker announces its own end (without an outcome — the reporter
   // alone states the verdict), so the drain can free the slot now.
   announceWorkerTestEnd(identity);
-  const deadline = Date.now() + SESSION_RESOLVE_TIMEOUT_MS;
+  // The window counts only time with NO session registered: a `202
+  // {pending: true}` answer (response.ok, so it reaches this branch)
+  // restarts it (plan 20261208_0505 P3g) — the snapshot's length is
+  // the consumer adapters' decision, never a number Gateforge guesses.
+  let deadline = Date.now() + SESSION_RESOLVE_TIMEOUT_MS;
   let lastDetail = 'no answer';
   while (Date.now() < deadline) {
     const response = await fetch(`${witnessUrl.replace(/\/$/, '')}/sessions/resolve`, {
@@ -292,7 +299,11 @@ async function resolveCurrentSession(): Promise<SessionCredential> {
       body: JSON.stringify({ testId: identity.testId, workerIndex: vitestWorkerSlot(identity.file) }),
     });
     if (response.ok) {
-      const body = (await response.json()) as Partial<SessionCredential>;
+      const body = (await response.json()) as Partial<SessionCredential> & { pending?: unknown };
+      if (body.pending === true) {
+        deadline = Date.now() + SESSION_RESOLVE_TIMEOUT_MS;
+        continue;
+      }
       if (typeof body.sessionId === 'string' && body.sessionId !== '') {
         const credential: SessionCredential = {
           sessionId: body.sessionId,
@@ -392,7 +403,31 @@ export function gateforgeSupertest(request: SupertestLike): (target: string) => 
           }),
         );
       }
-      return request(rewriteThroughProxy(target, credential.proxyUrl, appBaseUrl));
+      const rewritten = rewriteThroughProxy(target, credential.proxyUrl, appBaseUrl);
+      const inner = await request(rewritten);
+      // An unchanged target (not app-origin) is returned as-is. A
+      // rewritten one addresses the session proxy, which refuses any
+      // request without that session's token (handed out once by the
+      // resolve): wrap the Test each request method returns so it
+      // presents the credential.
+      if (rewritten === target) return inner;
+      const requestMethods: Record<string, true> = { get: true, post: true, put: true, patch: true, delete: true, head: true, options: true };
+      return new Proxy(inner, {
+        get(testObj, property) {
+          const value = Reflect.get(testObj, property, testObj);
+          if (typeof value !== 'function' || !(requestMethods[property as string] ?? false)) return value;
+          return (...methodArgs: unknown[]) => {
+            const test = (value as (...args: unknown[]) => SupertestTest).apply(testObj, methodArgs);
+            const set = test['set'];
+            if (typeof set !== 'function') return test;
+            return (set as (name: string, value: string) => SupertestTest).call(
+              test,
+              SESSION_PROXY_TOKEN_HEADER,
+              credential.sessionToken,
+            );
+          };
+        },
+      });
     })();
   };
 }

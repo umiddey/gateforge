@@ -32,6 +32,16 @@ export const ENV_FINGERPRINT_HEADER = 'x-gateforge-env-fingerprint';
 /** Marker header the SUT (or its attestation proxy) may present. */
 export const ATTESTATION_SCOPE_HEADER = 'x-gateforge-attestation-scope';
 
+/** Per-session credential header a test's own traffic presents to its session proxy (stripped before forwarding). */
+export const SESSION_PROXY_TOKEN_HEADER = 'x-gateforge-session-token';
+
+/**
+ * Marker header on a session proxy's OWN 403 refusal (never on a forwarded
+ * app response): the fixture fail-fasts the test on it instead of hanging
+ * to the test's timeout.
+ */
+export const SESSION_PROXY_REFUSAL_HEADER = 'x-gateforge-session-proxy-refusal';
+
 /** Evidence kinds the witness /records endpoint accepts (plan §5.3). */
 export const UI_ACTION_KIND = 'ui.action';
 export const UI_VISIBLE_RESULT_KIND = 'ui.visible-result';
@@ -262,17 +272,21 @@ export const WITNESS_URL_FILE = 'witness-url.json';
 /** Default per-witness-call timeout (pin #7: 5s). */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 
+/**
+ * The witness's interim `102 Processing` beat period for supervisor
+ * requests (plan 20261208_0505 P3h): a fifth of the supervisor's 5 s
+ * silence window, so a live witness always beats again before the
+ * supervisor's window elapses. Only supervisor requests carry the
+ * verifier key, so worker-side callers never receive a beat.
+ */
+export const WITNESS_HEARTBEAT_MS = 1_000;
+
 /** Bounded phases of one engine page visit; sweep RPCs budget each visited route. */
 export const ENGINE_PAGE_VISIT_STEP_TIMEOUT_MS = 15_000;
 export const ENGINE_PAGE_VISIT_ADDRESS_TIMEOUT_MS = 1_000;
 export const ENGINE_PAGE_VISIT_SETTLE_MS = 300;
 /** Bounded wait for in-flight app data requests before a visit is graded. */
 export const ENGINE_PAGE_VISIT_API_SETTLE_TIMEOUT_MS = ENGINE_PAGE_VISIT_STEP_TIMEOUT_MS;
-export const ENGINE_PAGE_VISIT_BUDGET_MS =
-  2 * ENGINE_PAGE_VISIT_STEP_TIMEOUT_MS +
-  ENGINE_PAGE_VISIT_ADDRESS_TIMEOUT_MS +
-  ENGINE_PAGE_VISIT_SETTLE_MS +
-  ENGINE_PAGE_VISIT_API_SETTLE_TIMEOUT_MS;
 
 /**
  * Bounded server-side page-observer flush: one quiet window, the app-data

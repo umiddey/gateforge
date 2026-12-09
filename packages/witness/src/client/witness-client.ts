@@ -36,6 +36,7 @@ import type {
   SessionPageObserverFlushRequest,
   SessionResolveRequest,
   SessionResolveResponse,
+  SessionPendingResponse,
 } from '../witness/types.js';
 
 export type { SessionPageObserverFlushRequest };
@@ -51,6 +52,15 @@ export class WitnessRequestError extends Error {
     this.detail = detail;
   }
 }
+
+/**
+ * Session credentials this process already resolved (plan P3c item 5),
+ * keyed by witness url, workerIndex and testId. The witness hands each
+ * credential out ONCE, so a second resolve for the same test (a fixture
+ * asking again) is answered from here and never reaches the witness
+ * again. Only 200 answers are kept: a 404 is not a credential.
+ */
+const resolvedSessionCache = new Map<string, SessionResolveResponse>();
 
 /**
  * Appends persistence adapter wall time to the run diagnostics.
@@ -159,12 +169,28 @@ export class WitnessClient {
    * already opened; it cannot create or extend one.
    *
    * Returns:
-   *   SessionResolveResponse when an open session answers; null when the
-   *   witness answers 404 (not yet opened, or sealed).
+   *   SessionResolveResponse when an open, READY session answers;
+   *   SessionPendingResponse while the session is registered but its
+   *   before-snapshots are still running (plan 20261208_0505 P3g) —
+   *   carried NO credential, and never cached: the caller asks again;
+   *   null when the witness answers 404 (not opened at all, or sealed).
    */
-  async resolveSession(request: SessionResolveRequest): Promise<SessionResolveResponse | null> {
+  async resolveSession(
+    request: SessionResolveRequest,
+  ): Promise<SessionResolveResponse | SessionPendingResponse | null> {
+    const key = `${this.url}\u0000${String(request.workerIndex)}\u0000${request.testId}`;
+    const cached = resolvedSessionCache.get(key);
+    if (cached !== undefined) return cached;
     try {
-      return await this.request<SessionResolveResponse>('/sessions/resolve', request);
+      const response = await this.request<SessionResolveResponse | SessionPendingResponse>(
+        '/sessions/resolve',
+        request,
+      );
+      // A pending answer (202) carries no credential: never cached, so
+      // every poll reaches the witness until the session is ready.
+      if ('pending' in response) return response;
+      resolvedSessionCache.set(key, response);
+      return response;
     } catch (error) {
       if (error instanceof WitnessRequestError && error.status === 404) return null;
       throw error;

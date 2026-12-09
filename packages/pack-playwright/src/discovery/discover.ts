@@ -132,6 +132,8 @@ export interface DiscoverResult {
   nativeClaims: Claim[];
   /** Playwright JSON reporter errors from native enumeration, verbatim. */
   nativeErrors: string[];
+  /** Why the native list failed (its exit code or first error line); null when it ran. */
+  nativeListFailure: string | null;
   nativeInstances: NativeInstance[];
   /**
    * Playwright project name → the names it depends on, as the RUNNER
@@ -417,6 +419,7 @@ export async function discoverTestCatalog(options: DiscoverOptions): Promise<Dis
       nativeClaims,
       nativeInstances: native.instances,
       nativeErrors: [...native.errors],
+      nativeListFailure: native.failure ?? null,
 
       ...(native.projectDependencies !== undefined
         ? { projectDependencies: native.projectDependencies }

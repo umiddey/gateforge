@@ -33,8 +33,14 @@
  * - reporter: the engine's own reporter entry forced by absolute path
  *   with run-state paths as CONSTRUCTOR OPTIONS (never env — worker
  *   processes must not learn the spool/outcomes locations);
- * - workers: 1, fullyParallel: false (serial — one open session at a
- *   time, so a worker can never reach another test's open session);
+ * - workers: 1 unless the `runtime.yml` cap allows more (`--workers N`; the
+ *   cap is a load limit read from the PR tree, not a trust boundary),
+ *   fullyParallel: false. A test never keeps another test's session
+ *   credential: the witness hands each session's credential out once, and
+ *   a second resolve seals that session `credential-contested`, which
+ *   blocks the run. The session proxy refuses any request without that
+ *   session's token (`x-gateforge-session-token`) the same way, so a bare
+ *   port address cannot feed another test's session either;
  * - retries: 0, forbidOnly: true (required retries are zero; `.only`
  *   in a required run is a runner-level error);
  * - no globalSetup/globalTeardown, no webServer, no consumer reporters.
@@ -118,6 +124,13 @@ export interface TrustedReporterOptions {
    * controls.
    */
   controlSpecPath?: string;
+  /**
+   * Optional canonical project-name aliases (`syntheticProject ->
+   * originalProject | null`) for scheduled wave/group runs, handed as
+   * trusted constructor data so the reporter maps synthetic scope
+   * names back to canonical project identities.
+   */
+  projectAliases?: Readonly<Record<string, string | null>>;
 }
 
 /** The engine's per-test timeout (ms) when a project declares no larger one. */
@@ -214,6 +227,17 @@ export interface TrustedConfigInput {
    * is unchanged, exactly as before.
    */
   trace?: 'off' | 'on' | 'retain-on-failure' | 'on-first-retry' | 'on-all-retries' | 'retain-on-first-failure';
+  /**
+   * Total Playwright worker limit (`1..32`, default `1`). Emitted at
+   * top-level `workers` in the synthesized trusted config.
+   */
+  workers?: number;
+  /**
+   * Optional canonical project-name aliases (`syntheticProject ->
+   * originalProject | null`) passed as trusted constructor data to
+   * the engine reporter.
+   */
+  projectAliases?: Readonly<Record<string, string | null>>;
 }
 
 /** One named project and the repo-relative files the plan attributed to it. */
@@ -267,6 +291,12 @@ export interface ProjectScope {
    * default; see {@link effectiveProjectTimeoutMs}.
    */
   timeoutMs?: number;
+  /**
+   * Optional per-project Playwright `TestProject.workers` limit (e.g.
+   * `1` for same-group serial execution in a scheduled multi-worker
+   * run). Omitted when unset.
+   */
+  workers?: number;
 }
 
 /** Thrown when a project-declared browser state may not be read. */
@@ -414,6 +444,10 @@ export function synthesizeTrustedConfig(input: TrustedConfigInput): {
   configPath: string;
   reporterOptions: TrustedReporterOptions;
 } {
+  const workers = input.workers ?? 1;
+  if (!Number.isInteger(workers) || workers < 1 || workers > 32) {
+    throw new RangeError(`trusted config workers must be an integer in 1..32 (got ${String(workers)})`);
+  }
   const reporterOptions: TrustedReporterOptions = {
     stateDir: input.stateDir,
     runId: input.runId,
@@ -424,6 +458,7 @@ export function synthesizeTrustedConfig(input: TrustedConfigInput): {
     // IDENTITY, handed here as trusted constructor data. Unarmed, the
     // field is absent and the reporter records every test as before.
     ...(input.controlSpecPath !== undefined ? { controlSpecPath: input.controlSpecPath } : {}),
+    ...(input.projectAliases !== undefined ? { projectAliases: input.projectAliases } : {}),
   };
   const testFiles = [...new Set(input.testFiles ?? [])].sort();
   const projects = [...new Set(input.projects ?? [])].sort();
@@ -480,6 +515,7 @@ export function synthesizeTrustedConfig(input: TrustedConfigInput): {
       ...(effectiveProjectTimeoutMs(scope.timeoutMs) > DEFAULT_TEST_TIMEOUT_MS
         ? { timeoutMs: effectiveProjectTimeoutMs(scope.timeoutMs) }
         : {}),
+      ...(scope.workers === undefined ? {} : { workers: scope.workers }),
     }))
     .filter((scope) => scope.name.length > 0 && scope.files.length > 0)
     .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
@@ -534,6 +570,7 @@ export function synthesizeTrustedConfig(input: TrustedConfigInput): {
       ...(scope.testDir === undefined ? {} : { testDir: scope.testDir }),
       // The project's own test timeout, only when it RAISES the default.
       ...(scope.timeoutMs === undefined ? {} : { timeout: scope.timeoutMs }),
+      ...(scope.workers === undefined ? {} : { workers: scope.workers }),
       ...(edges.length > 0 ? { dependencies: edges } : {}),
       // The declared state, for THIS project only. It rides in `use`
       // rather than at the top level so the `setup` project that writes
@@ -561,6 +598,9 @@ export function synthesizeTrustedConfig(input: TrustedConfigInput): {
                 ...(loneScope?.name === name && loneScope.timeoutMs !== undefined
                   ? { timeout: loneScope.timeoutMs }
                   : {}),
+                ...(loneScope?.name === name && loneScope.workers !== undefined
+                  ? { workers: loneScope.workers }
+                  : {}),
                 ...(loneScope?.name === name && loneScope.storageState !== undefined
                   ? { use: { storageState: loneScope.storageState } }
                   : {}),
@@ -568,7 +608,7 @@ export function synthesizeTrustedConfig(input: TrustedConfigInput): {
             )},`,
           ]
         : []),
-    '  workers: 1,',
+    `  workers: ${String(workers)},`,
     '  fullyParallel: false,',
     '  retries: 0,',
     '  forbidOnly: true,',

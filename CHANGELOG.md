@@ -1,5 +1,89 @@
 # Changelog
 
+## 0.26.0
+
+- **Added: sealed multi-worker `test-gates` runs — `--workers <n>` and
+  `--schedule <path>`.** A supervised `--changed`/`--test` run can now
+  execute Playwright with up to N workers (default stays 1) and order
+  body specs through a repo-relative schedule JSON
+  (`{schemaVersion:1, waves:[{groups:string[][]}]}`): each group runs
+  serial, wave N+1 starts only after wave N finishes, and
+  `projectAliases` keeps canonical project names in the spool, witness,
+  outcomes and receipt. `--workers` is capped by the `workers` key in
+  `.gateforge/runtime.yml` (1..32), which is itself bound into the
+  trusted policy digest, so a candidate cannot raise its own
+  parallelism; the schedule must name every planned body file — a
+  duplicate, unknown or missing one exits 2 before any test runs. A run
+  with `workers > 1` and/or a schedule seals `workers` and the
+  schedule's SHA-256 (`scheduleDigest`) into the authenticated
+  execution result, MAC-bound like the rest of the seal, so `check`
+  grades the exact parallelism and ordering that ran; serial unscheduled
+  runs stay byte-identical to 0.25.x (neither field is written). A
+  schedule that fails against the planned rows stops the witness and
+  exits non-zero instead of hanging.
+- **Fixed: a Playwright list that fails now stops `test-gates` with the
+  list's error.** `playwright test --list` exiting non-zero (for example
+  a spec that throws at load) used to register an empty expected set, so
+  every test failed as infra. The run now exits 2 before any test runs,
+  naming the first error line.
+- **Fixed: in a multi-worker run, a test can no longer take another
+  test's witness session.** The witness hands each session's credential
+  out once: a second `sessions/resolve` for an open session is refused
+  with 409 and seals that session `credential-contested`, which blocks
+  the run.
+- **Breaking: a session proxy refuses any request without that session's
+  token** (`x-gateforge-session-token`, sent by the Playwright fixture's
+  pages and service workers, `cy.request`, `gateforgeSupertest` and
+  `gateforge_http`). A refused request seals the session
+  `credential-contested`, which blocks the run. Browser traffic that
+  reaches the proxy origin outside Gateforge's routing (a browser the
+  test launched itself, or a page with no `routePageThroughSessionProxy`)
+  is now refused. **Breaking API:**
+  `routePageThroughSessionProxy(page, appBaseURL, sessionProxyURL,
+  sessionToken, onUnroutedOrigin?, initiatorForRequest?,
+  additionalProxies?)` takes the session token as a new required fourth
+  argument, and each former optional argument moves one place right.
+  Migration: pass the `sessionToken` of the same resolved session whose
+  `proxyUrl` you pass. A call without a string token throws, naming this
+  change.
+- **Fixed: a page on the session proxy origin keeps working with a
+  service worker or a WebSocket.** In Chromium, the fixture sends the
+  session token on service-worker requests to the session's own proxy. A
+  WebSocket handshake without the token gets 501 and no longer seals the
+  session (the proxy never carried upgrades). Firefox and WebKit
+  service-worker requests cannot be routed by Playwright and are still
+  refused.
+- **Fixed: a refused request fails the test at once.** The refusal
+  carries `x-gateforge-session-proxy-refusal`. When a fixture context or
+  a `routePageThroughSessionProxy` page receives it, Gateforge closes
+  that context (or page) with a reason that names the fix
+  (`route.fallback()`, not `route.continue()`, on the session origin).
+  Before, the test waited until its timeout.
+- **Fixed: `test-gates --workers` above 1 and `--schedule` are refused
+  for runners other than Playwright**, which never used them: no runner
+  seals a value its run did not act on.
+- **Fixed: a passed test's observe finalize no longer holds up the next
+  test on the same worker.** Runners that send no worker-side end
+  (Playwright, Cypress) used to run the finalize inline on the worker's
+  chain; a slow finalize used to fail that next test with
+  `No supervisor-issued witness session`.
+- **Fixed: Gateforge waits for your observe adapters, server probes and
+  the page sweep as long as the witness is still working.** Session
+  open, observe finalize (a create claim lists again after the test),
+  server-persistence probes and the page sweep no longer stop at a
+  fixed 5 s (or 5 s per claim). The witness reports progress every
+  second; only a witness that goes silent for 5 s fails the call.
+- **Removed: the `ENGINE_PAGE_VISIT_BUDGET_MS` constant**
+  (`@gate-forge/witness/constants`, re-exported by
+  `@gate-forge/pack-playwright`): the page sweep now waits like every
+  other supervisor call — on refreshed silence windows, not a computed
+  per-page budget.
+- **Fixed: a test whose observe adapters take longer than 5 s to list no
+  longer fails with `No supervisor-issued witness session`.** Playwright,
+  Cypress, Vitest and pytest tests wait while the witness reports the
+  session's before-snapshot still running. A session that was never
+  opened still fails after the same 5 s (Cypress 10 s).
+
 ## 0.25.1
 
 - **Fixed: a `Table` from a library outside SQLAlchemy no longer voids the

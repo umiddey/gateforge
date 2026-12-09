@@ -253,6 +253,12 @@ export const RuntimeConfigSchema = z
     trace: z
       .enum(['off', 'on', 'retain-on-failure', 'on-first-retry', 'on-all-retries', 'retain-on-first-failure'])
       .optional(),
+    /**
+     * Maximum Playwright worker count allowed on this repository
+     * (`1..32`, default `1`). Bound into `trustedPolicyDigest`, so a PR
+     * cannot raise its own parallelism beyond the owner-configured cap.
+     */
+    workers: z.number().int().min(1).max(32).optional(),
   })
   .strict()
   .superRefine((runtime, ctx) => {
