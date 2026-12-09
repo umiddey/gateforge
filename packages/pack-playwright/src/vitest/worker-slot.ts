@@ -4,10 +4,13 @@
  * session per worker slot", and Vitest runs FILES in parallel while
  * running the tests inside a file one at a time.
  *
- * The pack's reporter (vitest's MAIN process) and the in-test helper
- * (the worker that runs the test) must therefore agree on the slot of
- * a test, because both spool lifecycle events for it and the helper
- * resolves its session by `(workerIndex, testId)`. Vitest exposes no
+ * The pack's reporter (vitest's MAIN process) and the worker-side
+ * resolve must therefore agree on the slot of a test, because both
+ * spool lifecycle events for it and the worker resolves the session by
+ * `(workerIndex, testId)` — since plan 20261208_1215 P2 EVERY wired
+ * test resolves at start: the reporter-added own-session setup file
+ * (`./own-session.ts`) starts the helper's `resolveCurrentSession` for
+ * each test before its body. Vitest exposes no
  * worker identity to a reporter, so the slot is DERIVED from the
  * identity both sides already compute — the repo-relative posix test
  * file — with the same pure function in both processes.
