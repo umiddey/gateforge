@@ -598,27 +598,28 @@ describe('supervisor stress e2e through the real CLI (plan 20261021_0030_gf_infr
     const run = await runStressCase({
       titles: [slowFinalizeTitle, followerTitle],
       // The slow resources are claimed by the slow-finalize test ONLY:
-      // its finalize makes one serial adapter read per claim (2 × 3 s
-      // ≈ 6 s, inside the new 2 × 5 s per-claim budget), while the
-      // follower's own claim snapshots through a slow LIST at open
-      // (≈ 3 s, inside its 5 s open budget) — hence workers: 1, the
-      // follower runs on the SAME worker right after the slow-finalize
-      // test.
+      // its finalize makes one serial adapter read per claim (2 × 6 s
+      // ≈ 12 s, past P3f's 2 × 5 s per-claim budget but inside the
+      // beat-refreshed silence windows of P3h), while the follower's
+      // own claim snapshots through a slow LIST at open (≈ 3 s, inside
+      // its 5 s open budget) — hence workers: 1, the follower runs on
+      // the SAME worker right after the slow-finalize test.
       mappedTitles: [
         { title: slowFinalizeTitle, claims: READ_CLAIMS.slice(0, 2) },
         { title: followerTitle, claims: READ_CLAIMS.slice(2) },
       ],
       delays: { accounts: 0, orders: 0, invoices: 3_000 },
-      readDelays: { accounts: 3_000, orders: 3_000, invoices: 0 },
+      readDelays: { accounts: 6_000, orders: 6_000, invoices: 0 },
       workers: 1,
     });
     const evidence = `stdout:\n${run.stdout}\nstderr:\n${run.stderr}`;
-    // Fully green gate: the slow finalize resolved inside its per-claim
-    // budget OFF the worker path, so both tests passed with no abort
-    // and no lost session credential. Behind the inline drain the
-    // finalize aborted at its fixed 5 s budget ("The operation was
-    // aborted") and the follower failed "No supervisor-issued witness
-    // session for" (its begin waited behind the whole finalize).
+    // Fully green gate: the slow finalize resolved while the witness
+    // kept beating (each 6 s read sits past P3f's 5 s per-claim share,
+    // yet the silence windows stayed refreshed) OFF the worker path, so
+    // both tests passed with no abort and no lost session credential.
+    // Before P3h the finalize aborted at its fixed per-claim budget
+    // ("The operation was aborted") and the accounts/orders read claims
+    // stayed unsatisfied.
     expect(run.code, evidence).toBe(0);
     expect(run.report.summary?.blocking, evidence).toBe(0);
     expect(run.stderr, evidence).toContain('gateforge: run finished — 2 passed, 0 failed (0 infra, 0 test)');

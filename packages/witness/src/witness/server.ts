@@ -189,6 +189,7 @@ import {
   SESSION_PROXY_REFUSAL_HEADER,
   SESSION_PROXY_TOKEN_HEADER,
   VERIFIER_HEADER,
+  WITNESS_HEARTBEAT_MS,
 } from '../constants.js';
 import { PageObserverRegistrationError, registerPageObserver, sweepPageVisits } from './page-observer-registration.js';
 import { AdapterRegistryError, loadAdapters, makeAdapterContext } from './adapter-registry.js';
@@ -2568,6 +2569,21 @@ async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
+  // Interim `102 Processing` beats for the waiting supervisor (plan
+  // 20261208_0505 P3h): witness work under a supervisor call runs
+  // consumer code whose length the consumer decides (adapter
+  // lists/reads, server probes, the page sweep). Only supervisor
+  // requests carry the verifier key — worker-side callers never see a
+  // beat, which their HTTP stacks could not absorb. The supervisor's
+  // client restarts its silence window on every beat, so a live
+  // witness never trips the window; a silent one still fails it.
+  let beats: NodeJS.Timeout | undefined;
+  if (req.headers[VERIFIER_HEADER] !== undefined) {
+    beats = setInterval(() => {
+      if (!res.headersSent) res.writeProcessing();
+    }, WITNESS_HEARTBEAT_MS);
+    res.on('close', () => clearInterval(beats));
+  }
   try {
     const token = req.headers[RUN_HEADER];
     if (typeof token !== 'string' || !timingSafeEqual(token, state.options.token)) {
@@ -2914,6 +2930,8 @@ async function handleRequest(
       500,
       { error: `witness internal error: ${error instanceof Error ? error.message : String(error)}` },
     );
+  } finally {
+    clearInterval(beats);
   }
 }
 

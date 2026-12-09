@@ -75,8 +75,6 @@ export const DEFAULT_DRAIN_POLL_MS = 50;
 interface OpenSlot {
   sessionId: string;
   testId: string;
-  /** How many of the begin's claims are observe obligations; the finalize wait scales per claim. */
-  observeClaims: number;
 }
 
 /**
@@ -91,6 +89,9 @@ export interface DrainInfraEvent {
   /** How many times the drain hit this class during the run. */
   count: number;
 }
+
+/** The open-slot and end-tracking key: one worker slot per (worker, test) pair. */
+const slotKey = (workerIndex: number, testId: string): string => `${String(workerIndex)}\u0000${testId}`;
 
 /** Handle for a running drain (see {@link startSupervisorSpoolDrain}). */
 export interface SpoolDrainHandle {
@@ -128,28 +129,6 @@ export interface SpoolDrainHandle {
     infraEvents: DrainInfraEvent[];
     supervisorTiming: SupervisorPathTiming[];
   }>;
-  /**
-   * Waits until the witness has ANSWERED the first `count` drained
-   * persistence intents (refusals included — a typed refusal is an
-   * answer and lands in `intentFailures`).
-   *
-   * This is the trusted drain's own forward progress, not a runner-side
-   * signal: the supervised child only appends to the spool and can
-   * neither observe nor influence it. A caller that must not mutate the
-   * target between a `pre` intent and the state the witness probes uses
-   * this instead of a guessed sleep — once it resolves, the witness has
-   * already run (and answered) that intent's server-side probe.
-   *
-   * Args:
-   *   count: how many drained intents must have been answered.
-   *   timeoutMs: bound on the wait; the default is generous and only
-   *     fires when the witness is unreachable, never in a genuine run.
-   *
-   * Returns:
-   *   Promise<void>: resolves as soon as the count is reached; rejects
-   *     with a descriptive Error when the bound elapses first.
-   */
-  whenIntentsForwarded: (count: number, timeoutMs?: number) => Promise<void>;
   /**
    * Records what the trusted CLI accepted when it froze and released the
    * candidate. The final audit then requires the spool to carry EXACTLY
@@ -222,8 +201,8 @@ export function startSupervisorSpoolDrain(options: {
   const pollMs = options.pollMs ?? DEFAULT_DRAIN_POLL_MS;
   const openByWorker = new Map<number, OpenSlot>();
   // The declared observe obligations as one Set, built once: each
-  // begin's claims are matched against it to size that session's
-  // finalize budget, and non-empty means the run observes at all.
+  // begin's claims are matched against it, and non-empty means the run
+  // observes at all.
   const observeObligationSet = new Set(options.observeObligations ?? []);
   const observing = observeObligationSet.size > 0;
   // Begins that arrived while their worker slot was still busy with an
@@ -253,17 +232,11 @@ export function startSupervisorSpoolDrain(options: {
   // different outcome for the same test is a conflict, not a re-seal.
   const awaitingOutcome = new Map<
     string,
-    { sessionId: string; outcome: string | null; observeClaims: number }
+    { sessionId: string; outcome: string | null }
   >();
   const conflicts: string[] = [];
   const intentFailures: string[] = [];
   const observeNotes: string[] = [];
-  // Forward progress of the persistence channel, and the waiters a
-  // caller parks on it. Counted AFTER the witness answers, so the count
-  // is the drain's own fact and never something the runner child can
-  // assert for itself.
-  let answeredIntents = 0;
-  const forwardWaiters: ForwardWaiter[] = [];
   let offset = 0;
   let intentsOffset = 0;
   let running = true;
@@ -314,35 +287,6 @@ export function startSupervisorSpoolDrain(options: {
     outcomeChains = chained;
   };
 
-/** One parked `whenIntentsForwarded` wait and the count it waits for. */
-interface ForwardWaiter {
-  /** The count this caller is waiting for. */
-  count: number;
-  /** Resolves the caller's promise and clears its timer. */
-  release: () => void;
-  /** Rejects the caller's promise and unparks it. */
-  fail: (error: Error) => void;
-}
-
-/**
- * Releases exactly the waiters whose count the witness has now reached,
- * leaving the rest parked. A waiter for a larger count must NOT ride
- * out on an earlier answer: the caller is waiting for the probe of its
- * OWN nth intent, and resolving early would let it mutate the target
- * before that probe ran.
- */
-const releaseReachedWaiters = (): void => {
-  const stillWaiting: ForwardWaiter[] = [];
-  for (const waiter of forwardWaiters) {
-    if (answeredIntents >= waiter.count) waiter.release();
-    else stillWaiting.push(waiter);
-  }
-  forwardWaiters.length = 0;
-  for (const waiter of stillWaiting) forwardWaiters.push(waiter);
-};
-
-  const slotKey = (workerIndex: number, testId: string): string => `${String(workerIndex)}\u0000${testId}`;
-
   const openSessionFor = async (event: SpoolEvent): Promise<void> => {
     const workerIndex = event.workerIndex;
     begunTests.add(event.testId);
@@ -373,11 +317,6 @@ const releaseReachedWaiters = (): void => {
       );
       return;
     }
-    // The session's finalize budget scales per observe claim this begin
-    // declared (SupervisorClient.finalizeObserve).
-    const observeClaims = (event.claims ?? [])
-      .filter((claim) => observeObligationSet.has(claim))
-      .length;
     const openRequest = {
       testId: event.testId,
       workerIndex,
@@ -409,16 +348,19 @@ const releaseReachedWaiters = (): void => {
     if ('pending' in opened) {
       // A pending answer means the session is REGISTERED but its
       // before-snapshots are still running (plan 20261208_0505 P3g):
-      // the first open's response died with its transport (the 5 s
-      // client budget) and the recovery re-open answered 202. Keep
-      // sending the identical re-open every `pollMs` until the session
-      // is ready — the pending answer carries no credential, and a
-      // later re-open finds the session ready (200) or, for a
-      // persistent proxy failure, opens afresh and fails with 500 like
-      // any other open error (thrown, fail closed). The recursion is
-      // bounded by the witness's own snapshot bound: every adapter GET
-      // is capped (`adapterGet`), the runner's per-test timeout covers
-      // the wait, and the stall timeout ends the run.
+      // the first open's response died with its transport (a status-0
+      // open now means the witness went silent for its whole window or
+      // the socket died — plan 20261208_0505 P3h) and the recovery
+      // re-open answered 202. The pending poll stays as the recovery
+      // for exactly that case. Keep sending the identical re-open
+      // every `pollMs` until the session is ready — the pending answer
+      // carries no credential, and a later re-open finds the session
+      // ready (200) or, for a persistent proxy failure, opens afresh
+      // and fails with 500 like any other open error (thrown, fail
+      // closed). The recursion is bounded by the witness's own
+      // snapshot bound: every adapter GET is capped (`adapterGet`), the
+      // runner's per-test timeout covers the wait, and the stall
+      // timeout ends the run.
       const pollUntilReady = async (): Promise<SessionOpenResponse> => {
         await new Promise((resolveSleep) => setTimeout(resolveSleep, pollMs));
         const next = await client.openSession(openRequest);
@@ -426,7 +368,7 @@ const releaseReachedWaiters = (): void => {
       };
       opened = await pollUntilReady();
     }
-    openByWorker.set(workerIndex, { sessionId: opened.sessionId, testId: event.testId, observeClaims });
+    openByWorker.set(workerIndex, { sessionId: opened.sessionId, testId: event.testId });
   };
 
   /**
@@ -482,7 +424,7 @@ const releaseReachedWaiters = (): void => {
   const finalizeObserveQuietly = async (slot: OpenSlot): Promise<void> => {
     if (!observing) return;
     try {
-      const result = await client.finalizeObserve({ sessionId: slot.sessionId }, slot.observeClaims);
+      const result = await client.finalizeObserve({ sessionId: slot.sessionId });
       for (const done of result.finalized) {
         console.warn(
           `[gateforge] observe finalized '${done.obligationId}' (${
@@ -519,7 +461,6 @@ const releaseReachedWaiters = (): void => {
       awaitingOutcome.set(slot.testId, {
         sessionId: slot.sessionId,
         outcome: null,
-        observeClaims: slot.observeClaims,
       });
     } catch (error) {
       const message =
@@ -638,7 +579,6 @@ const releaseReachedWaiters = (): void => {
         const releasedSlot: OpenSlot = {
           sessionId: released.sessionId,
           testId: event.testId,
-          observeClaims: released.observeClaims,
         };
         const releasedOutcome = event.outcome;
         enqueueOutcomeChain(async () => {
@@ -707,52 +647,6 @@ const releaseReachedWaiters = (): void => {
       intentFailures.push(message);
       console.warn(`[gateforge] ${message}`);
     }
-    // The witness has now answered this intent either way, so the
-    // forward-progress count advances past refusals too.
-    answeredIntents += 1;
-    releaseReachedWaiters();
-  };
-
-  /**
-   * Waits until the witness has answered `count` drained intents.
-   *
-   * Args:
-   *   count: how many drained intents must have been answered.
-   *   timeoutMs: bound on the wait.
-   *
-   * Returns:
-   *   Promise<void>: resolves once the count is reached, rejects when
-   *     the bound elapses first.
-   */
-  const whenIntentsForwarded = async (count: number, timeoutMs = 10_000): Promise<void> => {
-    if (answeredIntents >= count) return;
-    await new Promise<void>((resolveReady, rejectTimeout) => {
-      const waiter: ForwardWaiter = {
-        count,
-        release: () => {
-          clearTimeout(timer);
-          resolveReady();
-        },
-        fail: (error: Error) => {
-          clearTimeout(timer);
-          rejectTimeout(error);
-        },
-      };
-      const timer = setTimeout(() => {
-        const index = forwardWaiters.indexOf(waiter);
-        if (index >= 0) forwardWaiters.splice(index, 1);
-        waiter.fail(
-          new Error(
-            `the supervisor drain forwarded only ${String(answeredIntents)} of ${String(count)} ` +
-              'persistence intents before the wait elapsed — the witness never answered them',
-          ),
-        );
-      }, timeoutMs);
-      forwardWaiters.push(waiter);
-      // An answer that landed while this waiter was being registered
-      // still resolves it — the count is re-checked, never assumed.
-      releaseReachedWaiters();
-    });
   };
 
   const drainOnce = async (): Promise<void> => {
@@ -988,7 +882,6 @@ const releaseReachedWaiters = (): void => {
         supervisorTiming: client.timingSnapshot(),
       };
     },
-    whenIntentsForwarded,
     markFreezeRelease: (marker): void => {
       freezeMarker = marker;
     },

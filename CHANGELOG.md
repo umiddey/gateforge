@@ -67,9 +67,17 @@
   (Playwright, Cypress) used to run the finalize inline on the worker's
   chain; a slow finalize used to fail that next test with
   `No supervisor-issued witness session`.
-- **Fixed: observe finalize waits 5 s per observe claim of the test**,
-  not 5 s in total, so a test with several slow adapter reads keeps its
-  evidence.
+- **Fixed: Gateforge waits for your observe adapters, server probes and
+  the page sweep as long as the witness is still working.** Session
+  open, observe finalize (a create claim lists again after the test),
+  server-persistence probes and the page sweep no longer stop at a
+  fixed 5 s (or 5 s per claim). The witness reports progress every
+  second; only a witness that goes silent for 5 s fails the call.
+- **Removed: the `ENGINE_PAGE_VISIT_BUDGET_MS` constant**
+  (`@gate-forge/witness/constants`, re-exported by
+  `@gate-forge/pack-playwright`): the page sweep now waits like every
+  other supervisor call — on refreshed silence windows, not a computed
+  per-page budget.
 - **Fixed: a test whose observe adapters take longer than 5 s to list no
   longer fails with `No supervisor-issued witness session`.** Playwright,
   Cypress, Vitest and pytest tests wait while the witness reports the

@@ -174,22 +174,19 @@ internalRules: []
 
 /**
  * Reviewed evidence adapter for tenant.accounts (the witness binds it).
- * The optional list delay (plan 20261208_0505 P3g) is a literal in the
+ * The list delay (plan 20261208_0505 P3g/P3h) is a literal in the
  * generated module, not an env read: the runner e2e runs the CLI
  * IN-PROCESS (`runCli`), whose `io.env` never reaches `process.env` —
  * and the witness child inherits `process.env` — so an env-var delay
- * would silently never apply. It targets the adapter's FIRST list —
- * the session-open before-snapshot the witness runs itself, which is
- * P3g's subject: a non-zero delay makes that snapshot run past the
- * supervisor's 5 s open budget, the case the pending re-open must
- * survive. Later lists (a create claim's after-list at finalize) stay
- * fast: a slow finalize is plan P3f's subject, bounded by its own
- * per-claim budget — an always-slow list would exceed it for a
- * one-claim test and abort the finalize, a different bug than P3g's.
+ * would silently never apply. EVERY list waits (plan P3h): the
+ * session-open before-snapshot AND the create claim's after-list at
+ * finalize both take the delay, so the run waits through witness work
+ * whose length the consumer decides — the pending-aware open survives
+ * the slow snapshot (P3g) and the beat-refreshed finalize survives the
+ * slow after-list (P3h).
  */
 function adapterSource(listDelayMs: number): string {
-  return `const lists = { count: 0 };
-const delayMs = ${JSON.stringify(listDelayMs)};
+  return `const delayMs = ${JSON.stringify(listDelayMs)};
 export default {
   async read(ctx, id) {
     const res = await ctx.get('/api/accounts/' + encodeURIComponent(String(id)));
@@ -198,11 +195,11 @@ export default {
     return res.json();
   },
   async list(ctx) {
-    // Deliberate real-timer wait (plan 20261208_0505 P3g): the delay IS
-    // the awaited condition — the before-snapshot must take this long,
-    // which deterministic timers cannot produce inside the witness
-    // process (rule exception, named). First list only (see above).
-    if (lists.count++ === 0 && delayMs > 0) {
+    // Deliberate real-timer wait (plan 20261208_0505 P3g/P3h): the delay IS
+    // the awaited condition — the before-snapshot and the finalize
+    // after-list must each take this long, which deterministic timers
+    // cannot produce inside the witness process (rule exception, named).
+    if (delayMs > 0) {
       await new Promise((resolveSleep) => setTimeout(resolveSleep, delayMs));
     }
     const res = await ctx.get('/api/accounts');

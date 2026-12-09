@@ -34,7 +34,7 @@
  * timers cannot produce (rule exception, named per the test-timer
  * rule).
  */
-import { createServer, type Server } from 'node:http';
+import { createServer, request as httpRequest, type Server } from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -444,5 +444,43 @@ describe('session open registers at once but resolves only when ready (plan P4 r
     expect(close.status).toBe(200);
     const trace = await fetch(`${witness.url}/runs/execution-trace`, { headers: supervisorHeaders() });
     expect(JSON.stringify(await trace.json())).toContain('credential-contested');
+  });
+
+  it('beats 102 Processing to verifier-keyed supervisor requests while snapshot work runs (plan 20261208_0505 P3h)', async () => {
+    const witness = await startReadyWitness();
+    // Raw node:http: undici's fetch hides 1xx answers, so the interim
+    // beats are observable only here. The slow before-snapshot list
+    // runs SLOW_MS (1 500 ms), past the first 1 000 ms beat. The
+    // real-timer wait IS the subject — the beat cadence is a wall-clock
+    // property of the witness's response stream, which deterministic
+    // timers cannot produce (rule exception, named).
+    const answer = await new Promise<{ status: number | undefined; beats: number }>(
+      (resolveAnswer, rejectAnswer) => {
+        // `information` is a ClientRequest event: the 1xx answers are
+        // parsed BEFORE the final response object exists, so the
+        // listener must ride the request, not the response.
+        let beats = 0;
+        const request = httpRequest(
+          `${witness.url}/sessions/open`,
+          { method: 'POST', headers: supervisorHeaders() },
+          (response) => {
+            const chunks: Buffer[] = [];
+            response.on('data', (chunk: Buffer) => chunks.push(chunk));
+            response.on('end', () => resolveAnswer({ status: response.statusCode, beats }));
+          },
+        );
+        request.on('information', (info: { statusCode?: number }) => {
+          if (info.statusCode === 102) beats += 1;
+        });
+        request.on('error', rejectAnswer);
+        request.end(
+          JSON.stringify({ testId: 'beats-while-snapshot', workerIndex: 0, claims: [SLOW_CLAIM, FAST_CLAIM] }),
+        );
+      },
+    );
+    expect(answer.status).toBe(200);
+    // At least one 102 beat reached the supervisor request before the
+    // final 200 (the snapshot round outlasted the beat period).
+    expect(answer.beats).toBeGreaterThanOrEqual(1);
   });
 });
