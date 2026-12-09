@@ -290,4 +290,50 @@ describe('browser-driven observation proxy (real chromium, playwright-evidence)'
       await target.stop();
     }
   });
+
+  it('a route.continue() refusal fails the pending action at once, and a non-string token throws at the call', async () => {
+    const target = await startTargetApp();
+    const witness = await startWitness({ runId: RUN_ID, token: TOKEN, verifierKey: VERIFIER_KEY, proxyTarget: target.url });
+    try {
+      const session = await openSupervisorSession(witness.url, TOKEN, 'browser-journey-refused', 0, VERIFIER_KEY);
+      const { chromium } = await import('playwright');
+      const browser = await chromium.launch({ headless: true });
+      try {
+        const context = await browser.newContext();
+        const page = await context.newPage();
+        await routePageThroughSessionProxy(page, target.url, session.proxyUrl as string, session.sessionToken as string);
+        // A test route registered after the Gateforge route runs first, and
+        // continue() ends the chain: the request leaves without the token.
+        await page.route('**/api/**', (route) => route.continue());
+        await page.goto(`${session.proxyUrl}/`);
+        const started = Date.now();
+        // The pending action must still be pending when the refusal lands:
+        // waitForResponse resolves AT the 403, so the close could not
+        // interrupt it. A UI wait for text the refusal document never
+        // shows stays pending, and its interruption error carries the
+        // close reason (an expect() would wrap it).
+        const pending = Promise.all([
+          page.getByText('Created').waitFor({ timeout: 30_000 }),
+          page.click('button[type="submit"]'),
+        ]);
+        await expect(pending, 'the refusal must fail the pending action, not leave the page waiting').rejects.toThrow(/route\.fallback\(\)/);
+        expect(Date.now() - started).toBeLessThan(5_000);
+        expect(page.isClosed()).toBe(true);
+
+        // A caller still on the 0.25 signature passes a non-string there:
+        // that must fail at the CALL, before it tags a non-string header
+        // and seals the session.
+        const late = await context.newPage();
+        await expect(
+          routePageThroughSessionProxy(late, target.url, session.proxyUrl as string, undefined as never),
+        ).rejects.toThrow('the 4th argument is now the session token (0.26.0)');
+        await context.close();
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      await witness.stop();
+      await target.stop();
+    }
+  }, 120_000);
 });

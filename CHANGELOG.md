@@ -31,12 +31,34 @@
   out once: a second `sessions/resolve` for an open session is refused
   with 409 and seals that session `credential-contested`, which blocks
   the run.
-- **Fixed: a session proxy now refuses any request without that
-  session's token (`x-gateforge-session-token`, sent by the Playwright
-  fixture, `cy.request`, `gateforgeSupertest` and `gateforge_http`).** A
-  refused request seals the session as `credential-contested`, which
-  blocks the run. `routePageThroughSessionProxy` takes the session token
-  as its new fourth argument.
+- **Breaking: a session proxy refuses any request without that session's
+  token** (`x-gateforge-session-token`, sent by the Playwright fixture's
+  pages and service workers, `cy.request`, `gateforgeSupertest` and
+  `gateforge_http`). A refused request seals the session
+  `credential-contested`, which blocks the run. Browser traffic that
+  reaches the proxy origin outside Gateforge's routing (a browser the
+  test launched itself, or a page with no `routePageThroughSessionProxy`)
+  is now refused. **Breaking API:**
+  `routePageThroughSessionProxy(page, appBaseURL, sessionProxyURL,
+  sessionToken, onUnroutedOrigin?, initiatorForRequest?,
+  additionalProxies?)` takes the session token as a new required fourth
+  argument, and each former optional argument moves one place right.
+  Migration: pass the `sessionToken` of the same resolved session whose
+  `proxyUrl` you pass. A call without a string token throws, naming this
+  change.
+- **Fixed: a page on the session proxy origin keeps working with a
+  service worker or a WebSocket.** In Chromium, the fixture sends the
+  session token on service-worker requests to the session's own proxy. A
+  WebSocket handshake without the token gets 501 and no longer seals the
+  session (the proxy never carried upgrades). Firefox and WebKit
+  service-worker requests cannot be routed by Playwright and are still
+  refused.
+- **Fixed: a refused request fails the test at once.** The refusal
+  carries `x-gateforge-session-proxy-refusal`. When a fixture context or
+  a `routePageThroughSessionProxy` page receives it, Gateforge closes
+  that context (or page) with a reason that names the fix
+  (`route.fallback()`, not `route.continue()`, on the session origin).
+  Before, the test waited until its timeout.
 - **Fixed: `test-gates --workers` above 1 and `--schedule` are refused
   for runners other than Playwright**, which never used them: no runner
   seals a value its run did not act on.

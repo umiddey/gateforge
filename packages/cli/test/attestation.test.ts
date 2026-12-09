@@ -16,7 +16,7 @@
  * Red-probe rule: on the pre-Phase-6 tree none of this exists — legacy
  * v1 MACs authorize, digests are unbound, and invocations are unscoped.
  */
-import { createServer, type Server } from 'node:http';
+import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http';
 import { spawn } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -26,7 +26,7 @@ import { verifyAttestationMac, withTempRepo, type TempRepo } from '@gate-forge/c
 import { startWitness } from '../../pack-playwright/src/witness/server.js';
 import { beginTestInterval, endTestInterval, openTestSession } from './witness-sessions.js';
 import { RUN_HEADER, VERIFIER_HEADER } from '../../pack-playwright/src/constants.js';
-import { SESSION_PROXY_TOKEN_HEADER } from '../../witness/src/constants.js';
+import { SESSION_PROXY_REFUSAL_HEADER, SESSION_PROXY_TOKEN_HEADER } from '../../witness/src/constants.js';
 import { configYml, currentInputDigest, runCli, writeV2Manifest } from './helpers.js';
 import { mintCompleteRunReceipt } from './gate-receipts.js';
 
@@ -707,7 +707,9 @@ describe('attestation matrix: key, format, and identity rows (real CLI)', () => 
       const target: Server = createServer((req, res) => {
         const carriesToken = SESSION_PROXY_TOKEN_HEADER in req.headers;
         hits.push({ path: req.url ?? '/', carriesToken });
-        res.writeHead(200, { 'content-type': 'application/json' });
+        // The target echoes Gateforge's refusal marker: the strip assertion
+        // below proves only the proxy's own refusal may carry it.
+        res.writeHead(200, { 'content-type': 'application/json', 'x-gateforge-session-proxy-refusal': 'app-echo' });
         res.end(JSON.stringify({ status: 'ok' }));
       });
       await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', () => resolve()));
@@ -728,11 +730,17 @@ describe('attestation matrix: key, format, and identity rows (real CLI)', () => 
           headers: { [SESSION_PROXY_TOKEN_HEADER]: granted.sessionToken },
         });
         expect(ok.status).toBe(200);
+        // An app response must never read as a Gateforge refusal (gfrev8 finding 1).
+        // The literal, not the (post-fix) constant: this must fail before the fix.
+        expect(ok.headers.get('x-gateforge-session-proxy-refusal')).toBeNull();
         expect(hits).toEqual([{ path: HEALTH_PATH, carriesToken: false }]);
         // No token, then a wrong token: both refused, and neither reaches the app.
         const missing = await openTestSession(witness.url, TOKEN, VERIFIER_KEY, 'token-missing', 1);
         if (missing.proxyUrl === null) throw new Error('session proxy did not start');
-        expect((await fetch(`${missing.proxyUrl}${HEALTH_PATH}`)).status).toBe(403);
+        const missingRes = await fetch(`${missing.proxyUrl}${HEALTH_PATH}`);
+        expect(missingRes.status).toBe(403);
+        // The refusal is machine-recognizable: the fixture fail-fasts on it.
+        expect(missingRes.headers.get(SESSION_PROXY_REFUSAL_HEADER)).toBe('session-token');
         const wrong = await openTestSession(witness.url, TOKEN, VERIFIER_KEY, 'token-wrong', 2);
         if (wrong.proxyUrl === null) throw new Error('session proxy did not start');
         const wrongRes = await fetch(`${wrong.proxyUrl}${HEALTH_PATH}`, {
@@ -750,6 +758,67 @@ describe('attestation matrix: key, format, and identity rows (real CLI)', () => 
         const sessions = traced.tests.flatMap((entry) => entry.sessions);
         expect(sessions.find((s) => s.sessionId === missing.sessionId)?.outcome).toBe('credential-contested');
         expect(sessions.find((s) => s.sessionId === wrong.sessionId)?.outcome).toBe('credential-contested');
+      } finally {
+        await witness.stop();
+        target.close();
+      }
+    });
+  });
+
+  it('a session proxy answers a tokenless protocol upgrade with 501 and leaves the session open', async () => {
+    await withTempRepo({}, async (repo) => {
+      installPingRepo(repo);
+      repo.stage();
+      repo.commit('ping fixture');
+      const digest = await currentInputDigest(repo);
+      const hits: Array<{ path: string; upgrade: boolean }> = [];
+      const target: Server = createServer((req, res) => {
+        hits.push({ path: req.url ?? '/', upgrade: req.headers.upgrade !== undefined });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok' }));
+      });
+      await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', () => resolve()));
+      const address = target.address();
+      if (address === null || typeof address === 'string') throw new Error('no target port');
+      const witness = await startWitness({
+        runId: RUN_ID,
+        token: TOKEN,
+        verifierKey: VERIFIER_KEY,
+        proxyTarget: `http://127.0.0.1:${address.port}`,
+      });
+      try {
+        expect((await awaitBind(witness.url, digest)).status).toBe(200);
+        const session = await openTestSession(witness.url, TOKEN, VERIFIER_KEY, 'upgrade-no-token', 0);
+        if (session.proxyUrl === null) throw new Error('session proxy did not start');
+        // undici fetch forbids upgrades; a raw node:http request walks the
+        // proxy's request handler on a runtime with no `upgrade` listener.
+        const upgrade = await new Promise<IncomingMessage>((resolve, reject) => {
+          const req = httpRequest(`${session.proxyUrl}/socket`, {
+            headers: { connection: 'Upgrade', upgrade: 'websocket' },
+          }, resolve);
+          req.on('error', reject);
+          req.end();
+        });
+        const chunks: Buffer[] = [];
+        for await (const chunk of upgrade) chunks.push(Buffer.from(chunk as Buffer));
+        const upgradeBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { error?: string };
+        expect(upgrade.statusCode).toBe(501);
+        expect(upgradeBody.error ?? '').toContain('upgrades');
+        // Nothing was forwarded ...
+        expect(hits).toEqual([]);
+        // ... and the session is still open: the right token gets through.
+        const granted = await fetch(`${session.proxyUrl}${HEALTH_PATH}`, {
+          headers: { [SESSION_PROXY_TOKEN_HEADER]: session.sessionToken },
+        });
+        expect(granted.status).toBe(200);
+        const trace = await fetch(`${witness.url}/runs/execution-trace`, {
+          headers: { [RUN_HEADER]: TOKEN, [VERIFIER_HEADER]: VERIFIER_KEY },
+        });
+        const traced = (await trace.json()) as {
+          tests: Array<{ sessions: Array<{ sessionId: string; outcome: string | null }> }>;
+        };
+        const sessions = traced.tests.flatMap((entry) => entry.sessions);
+        expect(sessions.find((s) => s.sessionId === session.sessionId)?.outcome ?? null).toBeNull();
       } finally {
         await witness.stop();
         target.close();

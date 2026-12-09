@@ -22,11 +22,11 @@ import { chromium, firefox, webkit, request as playwrightRequest } from 'playwri
 import type { Page, TestInfo } from 'playwright/test';
 import { createServer as createTcpServer } from 'node:net';
 import { once } from 'node:events';
-import type { APIRequestContext, Browser, BrowserContext, CDPSession, Route } from 'playwright/test';
+import type { APIRequestContext, Browser, BrowserContext, CDPSession, Response, Route } from 'playwright/test';
 
 import { expect, test as base } from './consumer-runner.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ENV_WITNESS_URL, SESSION_PROXY_TOKEN_HEADER } from '../constants.js';
+import { ENV_WITNESS_URL, SESSION_PROXY_REFUSAL_HEADER, SESSION_PROXY_TOKEN_HEADER } from '../constants.js';
 import {
   createEvidence,
   type EvidenceApi,
@@ -373,9 +373,21 @@ export async function routePageThroughSessionProxy(
   initiatorForRequest?: (method: string, url: string) => Promise<'page' | 'test-code' | 'unknown'>,
   additionalProxies: readonly { appOrigin: string; proxyUrl: string }[] = [],
 ): Promise<void> {
+  if (typeof sessionToken !== 'string' || sessionToken === '') {
+    // A caller still on the 0.25 signature passes a function or undefined
+    // here; tagging that as a header value would seal the session. Fail
+    // at the CALL, naming the migration.
+    throw new TypeError(
+      'routePageThroughSessionProxy: the 4th argument is now the session token (0.26.0); pass session.sessionToken ' +
+        'from the session whose proxyUrl you pass',
+    );
+  }
   const routes = sessionProxyRoutes(appBaseURL, sessionProxyURL, sessionToken, additionalProxies);
   if (routes.length === 0) return;
 
+  // A refusal the page can see fails the test at once (route.fallback()
+  // skipped by a test's route.continue(), an unrouted page, ...).
+  page.on('response', sessionProxyRefusalListener(routes, (reason) => page.close({ reason })));
   await page.route('**/*', sessionProxyRoute(routes, onUnroutedOrigin, initiatorForRequest));
 }
 
@@ -465,6 +477,50 @@ function sessionProxyRoute(
     // Yield to consumer context routes while carrying the session rewrite.
     // continue() would skip their stubs and change the test's response.
     await route.fallback({ url: requestURL.href, headers });
+  };
+}
+
+/** A Playwright `response` listener built by {@link sessionProxyRefusalListener}. */
+type SessionProxyRefusalListener = (response: Response) => void;
+
+/**
+ * The fail-fast response listener: a session proxy's OWN 403 carries
+ * SESSION_PROXY_REFUSAL_HEADER, and nothing else does (the proxy strips
+ * that header from every forwarded app response; an app 403 passes
+ * through untouched). A response carrying it means this session is
+ * sealed `credential-contested` and the test cannot pass, so `close`
+ * runs ONCE with a reason that names the fix — the pending Playwright
+ * action rejects with it instead of the test hanging to its timeout.
+ *
+ * Args:
+ *   routes: the session's routing table (only refusals from the
+ *     session's own proxy origins react).
+ *   close: the ORIGINAL close (context.close/page.close), never a
+ *     wrapper that flushes evidence for a sealed session.
+ *
+ * Returns:
+ *   SessionProxyRefusalListener: for `context.on('response', …)` or
+ *   `page.on('response', …)`.
+ */
+function sessionProxyRefusalListener(
+  routes: readonly SessionProxyRoute[],
+  close: (reason: string) => Promise<void>,
+): SessionProxyRefusalListener {
+  let closed = false;
+  return (response) => {
+    if (closed) return;
+    const refused = response.headers()[SESSION_PROXY_REFUSAL_HEADER];
+    if (refused === undefined) return;
+    const url = new URL(response.url());
+    if (!routes.some((entry) => url.origin === entry.sessionOrigin.origin)) return;
+    closed = true;
+    // One line, within the CLI's MAX_STREAM_TEXT: the failure line carries
+    // the refused request, the cause, the seal, and the fix — so the
+    // test's output names route.fallback() before the cap truncates.
+    const reason =
+      `Gateforge session proxy refused ${response.request().method()} ${url.pathname}: no session token, session ` +
+      'sealed credential-contested; pass it on with route.fallback(), not route.continue().';
+    void close(reason).catch(() => undefined);
   };
 }
 
@@ -685,6 +741,7 @@ const extended = browserRunner.extend<EvidenceFixtures>({
       route: BrowserContext['route'];
       close: BrowserContext['close'];
       listener: (page: Page) => void;
+      refusalListener: SessionProxyRefusalListener;
       popupRoute: (route: Route) => Promise<void>;
     }>();
     let active = true;
@@ -738,15 +795,39 @@ const extended = browserRunner.extend<EvidenceFixtures>({
       const contextRoute = context.route;
       const contextClose = context.close;
       const listener = (page: Page): void => { if (active) void preparePage(page); };
+      // The session proxy's own refusal fails the test NOW (the pending
+      // action rejects with the reason): close with the ORIGINAL close —
+      // not the wrapper below, which would flush the observer of a
+      // sealed session. A context listener also sees Chromium
+      // service-worker responses.
+      const refusalListener = sessionProxyRefusalListener(routes, (reason) => contextClose.call(context, { reason }));
       // Playwright cannot page-route a popup's initial navigation. A
       // context guard catches only requests that missed the page route;
       // normal page routes rewrite first and fall through untouched here.
+      // Service-worker requests never pass through a page route: this
+      // context route is the only router that sees them (Chromium only —
+      // Playwright routes no service-worker request in Firefox or
+      // WebKit), so it tags the session's OWN service-worker requests
+      // with the session credential and passes every other one on.
       const popupRoute = async (route: Route): Promise<void> => {
-        const popupURL = route.request().url();
+        const request = route.request();
+        if (request.serviceWorker() !== null) {
+          const serviceWorkerURL = new URL(request.url());
+          const serviceWorkerSession = routes.find((entry) => serviceWorkerURL.origin === entry.sessionOrigin.origin);
+          if (serviceWorkerSession === undefined) {
+            await route.fallback();
+            return;
+          }
+          await route.fallback({
+            headers: { ...request.headers(), [SESSION_PROXY_TOKEN_HEADER]: serviceWorkerSession.sessionToken },
+          });
+          return;
+        }
+        const popupURL = request.url();
         const routedPopup =
           (appOriginPrefixes ?? []).some((prefix) => popupURL.startsWith(prefix)) ||
           routes.some((entry) => popupURL.startsWith(`${entry.sessionOrigin.origin}/`));
-        if (!active || initialPopupRoute === null || route.request().serviceWorker() !== null || !routedPopup) {
+        if (!active || initialPopupRoute === null || !routedPopup) {
           await route.fallback();
           return;
         }
@@ -755,7 +836,7 @@ const extended = browserRunner.extend<EvidenceFixtures>({
         // the event-installed page route and its initiator tracking.
         await initialPopupRoute(route);
       };
-      contexts.set(context, { newPage, route: contextRoute, close: contextClose, listener, popupRoute });
+      contexts.set(context, { newPage, route: contextRoute, close: contextClose, listener, refusalListener, popupRoute });
       context.close = async (...args) => {
         // A popup can finish loading before its asynchronous CDP setup.
         // Complete that setup before the consumer destroys the context.
@@ -769,6 +850,7 @@ const extended = browserRunner.extend<EvidenceFixtures>({
         return page;
       };
       context.on('page', listener);
+      context.on('response', refusalListener);
       if (session.proxyUrl !== null) {
         await contextRoute.call(context, '**/*', popupRoute);
         context.route = async (...args) => {
@@ -812,6 +894,7 @@ const extended = browserRunner.extend<EvidenceFixtures>({
         context.route = hooks.route;
         context.close = hooks.close;
         context.off('page', hooks.listener);
+        context.off('response', hooks.refusalListener);
       }
       for (const [page, close] of pageClosers) page.close = close;
       try {

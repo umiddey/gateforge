@@ -1,4 +1,4 @@
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, symlinkSync, unlinkSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
@@ -61,6 +61,134 @@ const PROCESS_PROBE = `JSON.stringify({
   playwrightModule: require.resolve('@playwright/test'),
   nodeOptions: process.env.NODE_OPTIONS,
 })`;
+
+// The Load-button page the fail-fast spec drives: unlike the harness page
+// above it shows 'Loaded' ONLY on an OK response, so a refusal cannot let
+// the spec pass by printing the error body.
+const REFUSED_PAGE = `<!doctype html>
+<html><body><button>Load</button><div id="result"></div><script>
+document.querySelector("button").onclick=async()=>{const response=await fetch("/api/items");const body=await response.json();document.querySelector("#result").textContent=response.ok?(body.message||"Loaded"):"Failed"}</script>
+</body></html>`;
+
+const SW_PAGE = `<!doctype html>
+<html><body><div id="result">Loading</div><script>
+navigator.serviceWorker.register('/sw.js');
+navigator.serviceWorker.ready.then(async () => {
+  const response = await fetch('/api/items');
+  document.querySelector("#result").textContent = 'Loaded ' + response.status;
+});
+</script></body></html>`;
+
+const SW_SOURCE = `self.addEventListener('install', () => { self.skipWaiting(); });
+self.addEventListener('activate', (event) => { event.waitUntil(self.clients.claim()); });
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  if (url.pathname.startsWith('/api/')) event.respondWith(fetch(event.request));
+});`;
+
+const SW_TITLE = 'service worker fetch on the session proxy origin is tagged, forwarded, and observed';
+const SW_SPEC = `import { test, expect } from '@playwright/test';
+import { WitnessClient } from '@gate-forge/pack-playwright';
+test('${SW_TITLE}', async ({ page }, testInfo) => {
+  const session = await new WitnessClient().resolveSession({ testId: testInfo.testId, workerIndex: testInfo.workerIndex });
+  if (!session || session.proxyUrl === null) throw new Error('no session credential');
+  await page.goto(session.proxyUrl + '/');
+  await expect(page.getByText('Loaded 200')).toBeVisible({ timeout: 10_000 });
+});
+`;
+
+const REFUSED_TITLE = 'a refused session-origin request fails the test at once';
+const REFUSED_SPEC = `import { test, expect } from '@playwright/test';
+import { WitnessClient } from '@gate-forge/pack-playwright';
+test('${REFUSED_TITLE}', async ({ page }, testInfo) => {
+  const session = await new WitnessClient().resolveSession({ testId: testInfo.testId, workerIndex: testInfo.workerIndex });
+  if (!session || session.proxyUrl === null) throw new Error('no session credential');
+  // A test route registered after the Gateforge route runs first, and
+  // continue() ends the chain: the request leaves without the token.
+  await page.route('**/api/**', (route) => route.continue());
+  await page.goto(session.proxyUrl + '/plain');
+  await page.getByRole('button', { name: 'Load' }).click();
+  // locator.waitFor, not expect().toBeVisible(): the interruption error of
+  // a plain wait carries the close reason as its message, so the refusal
+  // text reaches the CLI's failure line (an expect() wraps it and the
+  // first line would only say 'expect(locator).toBeVisible() failed').
+  await page.getByText('Loaded').waitFor({ timeout: 90_000 });
+});
+`;
+
+type ObservedRecord = { kind: string; testId?: string; payload?: { exchanges?: Array<{ url: string }> } };
+type RunOutcomeRow = { status: string; file?: string; titlePath: string[]; runnerTestId?: string };
+type SessionTraceRow = { file?: string; titlePath: string[]; sessions: Array<{ sessionId: string; outcome: string | null }> };
+
+/**
+ * Runs one witnessed `test-gates --changed` against an app whose pages the
+ * caller describes per URL, with the same detector/policies/test-map shape
+ * for `GET /api/items` as the attribute-everything harness in the `it`
+ * above. Returns the CLI outcome plus the parsed records and execution
+ * result.
+ */
+async function runRoutedSessionRun(options: {
+  serve: (req: IncomingMessage, res: ServerResponse) => void;
+  specs: Record<string, string>;
+  entries: Array<{ file: string; title: string }>;
+}): Promise<{ code: number | null; stdout: string; stderr: string; evidence: string; records: ObservedRecord[]; result: { outcomes: RunOutcomeRow[]; sessionTrace: SessionTraceRow[] } }> {
+  const app = createServer((req, res) => {
+    res.setHeader('x-gateforge-env-fingerprint', FINGERPRINT);
+    options.serve(req, res);
+  });
+  await new Promise<void>((resolve) => app.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(app.address() as AddressInfo).port}`;
+  try {
+    return await withTempRepo({}, async (repo) => {
+      installStrictFixture(repo, {});
+      const items = endpointResourceName('GET', '/api/items');
+      const claims = `['tenant.${items}:http:request-observed', 'tenant.${items}:http:response-status-ok']`;
+      const specFiles: Record<string, string> = {};
+      for (const { file } of options.entries) specFiles[`specs/${file}`] = options.specs[file]!;
+      repo.writeFiles({
+        ...specFiles,
+        '.gateforge.yml': `${GATEFORGE_YML.replace('adapters: .gateforge/adapters', 'adapters: .gateforge/adapters-api')}runtime: .gateforge/runtime.yml\n`,
+        '.gateforge/adapters-api/.gitkeep': '',
+        '.gateforge/runtime.yml': 'schemaVersion: 1\nenvAllowlist: [TEST_SERVICE_URL]\n',
+        '.gateforge/fixture-detector.mjs': "import { endpointResourceName } from '@gate-forge/http-contract';\nexport default { async discover() { const resourceName = endpointResourceName('GET', '/api/items'); return { resources: [{ schemaVersion: 1, id: 'items', kind: 'http.endpoint', source: 'src/accounts.js', location: { file: 'src/accounts.js', line: 1, col: 0 }, detectorVersion: '1.0.0', attributes: { resourceName, method: 'GET', canonicalPath: '/api/items', identity: 'GET /api/items' } }], unresolved: [], findings: [], classificationSignals: ['plane', 'identity'].map(dimension => ({ schemaVersion: 1, target: { resourceName }, dimension, assertion: dimension === 'plane' ? 'tenant' : ['GET', '/api/items'], basis: 'declaration', source: 'gateforge.fixture', location: { file: 'src/accounts.js', line: 1, col: 0 }, detector: { id: 'gateforge.fixture', version: '1.0.0' } })) }; } };\n",
+        '.gateforge/policies.yml': 'schemaVersion: 1\npolicies:\n  - id: observed\n    when: { kind: http.endpoint }\n    require: [http:request-observed, http:response-status-ok]\n',
+        'playwright.config.mjs': `export default { testDir: 'specs', workers: 1, retries: 0, timeout: 120_000, projects: [{ name: 'chromium', use: { browserName: 'chromium' } }], use: { headless: true, baseURL: process.env.TEST_SERVICE_URL } };\n`,
+        '.gateforge/test-map.yml': 'schemaVersion: 1\ntests:\n' + options.entries.map(({ file, title }) => `  - key: playwright:chromium:specs/${file}:${title}\n    selector: { runner: playwright, project: chromium, file: specs/${file}, titlePath: ['${title}'] }\n    kind: observed-e2e\n    claims: ${claims}\n    reason: Browser action loads items.\n`).join(''),
+      });
+      repo.git(['add', '-A']);
+      repo.git(['commit', '--no-gpg-sign', '--quiet', '-m', 'routed session fixture']);
+      repo.writeFiles({ 'src/accounts.js': '// changed endpoint source\n' });
+      repo.git(['add', 'src/accounts.js']);
+      const { env } = operatorEnvironment();
+      const child = spawn(process.execPath, [join(ROOT, 'packages/cli/bin/gateforge.js'), 'test-gates', '--changed', '--format', 'json'], {
+        cwd: repo.root,
+        env: {
+          ...stripGateforgeAmbient(process.env),
+          ...env,
+          TEST_SERVICE_URL: url,
+          GATEFORGE_APP_BASE_URL: url,
+          GATEFORGE_TARGET_BASE_URL: url,
+          GATEFORGE_TARGET_FINGERPRINT: FINGERPRINT,
+          GATEFORGE_APPROVED_POLICY_DIGEST: trustedPolicyDigestForConfig(repo.root, loadConfigAt(repo.root)),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = ''; let stderr = '';
+      child.stdout.on('data', chunk => { stdout += String(chunk); });
+      child.stderr.on('data', chunk => { stderr += String(chunk); });
+      const code = await new Promise<number | null>((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
+      const evidence = `${stdout}\n${stderr}`;
+      const recordsPath = repo.path('.gateforge/test-gates/records.json');
+      const resultPath = repo.path('.gateforge/test-gates/execution-result.json');
+      const records = existsSync(recordsPath) ? JSON.parse(readFileSync(recordsPath, 'utf8')) as ObservedRecord[] : [];
+      const result = existsSync(resultPath) ? JSON.parse(readFileSync(resultPath, 'utf8')) as { outcomes: RunOutcomeRow[]; sessionTrace: SessionTraceRow[] } : { outcomes: [], sessionTrace: [] };
+      return { code, stdout, stderr, evidence, records, result };
+    });
+  } finally {
+    await new Promise<void>((resolve, reject) => app.close(error => error ? reject(error) : resolve()));
+    cleanupWitnessedFixture();
+  }
+}
 
 describe('automatic witnessed Playwright sessions', () => {
   it.each([false, true])('attributes every unchanged import shape, preserves extension hooks and direct API boundaries (CJS-only shim: %s)', async (cjsOnlyShim) => {
@@ -229,5 +357,53 @@ createServer((req, res) => { res.setHeader('content-type', 'application/json'); 
       await new Promise<void>((resolve, reject) => app.close(error => error ? reject(error) : resolve()));
       cleanupWitnessedFixture();
     }
+  }, 240_000);
+
+  it('a service worker on the session proxy origin is tagged, forwarded, and observed', async () => {
+    const run = await runRoutedSessionRun({
+      entries: [{ file: 'sw.spec.ts', title: SW_TITLE }],
+      specs: { 'sw.spec.ts': SW_SPEC },
+      serve: (req, res) => {
+        if (req.url === '/') {
+          res.setHeader('content-type', 'text/html');
+          res.end(SW_PAGE);
+        } else if (req.url === '/sw.js') {
+          res.setHeader('content-type', 'text/javascript');
+          res.end(SW_SOURCE);
+        } else { res.setHeader('content-type', 'application/json'); res.end('{}'); }
+      },
+    });
+    const evidence = run.evidence;
+    expect(run.code, evidence).toBe(0);
+    const outcome = run.result.outcomes.find((row) => row.file === 'specs/sw.spec.ts');
+    expect.soft(outcome?.status, evidence).toBe('passed');
+    const traceRow = run.result.sessionTrace.find((row) => row.file === 'specs/sw.spec.ts');
+    expect.soft(traceRow?.sessions[0]?.outcome, evidence).toBe('passed');
+    const observed = run.records.filter((row) => row.kind === 'http.observed' && row.testId === outcome?.runnerTestId);
+    expect.soft(observed.flatMap((row) => row.payload?.exchanges ?? []).some((exchange) => exchange.url.endsWith('/api/items')), evidence).toBe(true);
+  }, 240_000);
+
+  it('a refused session-origin request fails the test at once instead of hanging to its timeout', async () => {
+    const started = Date.now();
+    const run = await runRoutedSessionRun({
+      entries: [{ file: 'refused.spec.ts', title: REFUSED_TITLE }],
+      specs: { 'refused.spec.ts': REFUSED_SPEC },
+      serve: (req, res) => {
+        if (req.url === '/plain') {
+          res.setHeader('content-type', 'text/html');
+          res.end(REFUSED_PAGE);
+        } else { res.setHeader('content-type', 'application/json'); res.end('{}'); }
+      },
+    });
+    const wallSeconds = (Date.now() - started) / 1000;
+    const evidence = run.evidence;
+    expect(run.code, evidence).not.toBe(0);
+    expect.soft(wallSeconds, `wall ${wallSeconds.toFixed(1)}s; a hung run waits out the in-spec 90s ${evidence}`).toBeLessThan(60);
+    expect.soft(evidence).toContain('session proxy refused GET /api/items');
+    expect.soft(evidence).toContain('route.fallback()');
+    const outcome = run.result.outcomes.find((row) => row.file === 'specs/refused.spec.ts');
+    expect.soft(outcome?.status, evidence).toBe('failed');
+    const traceRow = run.result.sessionTrace.find((row) => row.file === 'specs/refused.spec.ts');
+    expect.soft(traceRow?.sessions[0]?.outcome, evidence).toBe('credential-contested');
   }, 240_000);
 });

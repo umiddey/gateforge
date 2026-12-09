@@ -186,6 +186,7 @@ import {
   OBSERVED_KIND,
   PERSISTENCE_KIND,
   RUN_HEADER,
+  SESSION_PROXY_REFUSAL_HEADER,
   SESSION_PROXY_TOKEN_HEADER,
   VERIFIER_HEADER,
 } from '../constants.js';
@@ -1148,9 +1149,16 @@ async function startObservedProxy(
     // that session's token (handed out once by /sessions/resolve). A
     // request without it is refused 403 — nothing is forwarded, recorded,
     // or counted — and the session seals `credential-contested` (the
-    // traffic was not the owner's, so the run is incomplete). The shared
-    // proxy (sessionId null) stays unauthenticated: the run token gates
-    // it at HTTP level, and its traffic is unattributed by design.
+    // traffic was not the owner's, so the run is incomplete). The refusal
+    // carries SESSION_PROXY_REFUSAL_HEADER so the fixture can fail the
+    // test at once (the header is stripped from every forwarded app
+    // response below, so only the proxy's own refusal carries it). A
+    // protocol upgrade is answered 501 and does NOT seal: the proxy never
+    // carried upgrades, so pre-0.26.0 the handshake simply failed and the
+    // app fell back (e.g. socket.io polling) without sealing anything.
+    // The shared proxy (sessionId null) stays unauthenticated: the run
+    // token gates it at HTTP level, and its traffic is unattributed by
+    // design.
     if (sessionId !== null) {
       const session = state.sessions.get(sessionId);
       const presented = req.headers[SESSION_PROXY_TOKEN_HEADER];
@@ -1160,7 +1168,24 @@ async function startObservedProxy(
         timingSafeEqual(presented, session.token);
       if (!tokenOk) {
         req.resume();
-        sendJson(res, 403, { error: 'session proxy: missing or wrong session token' });
+        if (req.headers.upgrade !== undefined) {
+          res.writeHead(501, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(canonicalOf({
+            error: 'session proxy: protocol upgrades (WebSocket) are not carried; nothing was forwarded',
+          }));
+          return;
+        }
+        // Write the head directly (sendJson sets only content-type): the
+        // marker header is what fail-fast listens for.
+        res.writeHead(403, {
+          'content-type': 'application/json; charset=utf-8',
+          [SESSION_PROXY_REFUSAL_HEADER]: 'session-token',
+        });
+        res.end(canonicalOf({
+          error:
+            'session proxy: missing or wrong session token (x-gateforge-session-token): drive the page with the ' +
+            'Gateforge page fixture or routePageThroughSessionProxy, and let test routes on this origin use route.fallback()',
+        }));
         if (session !== undefined && session.status === 'open') {
           void sealOpenSession(state, session, 'credential-contested');
         }
@@ -1354,7 +1379,11 @@ async function startObservedProxy(
           settleFlight();
         });
         upstream.on('error', settleFlight);
-        res.writeHead(status, upstream.headers);
+        // Only the proxy's OWN refusal may carry the marker header: an app
+        // response that presents it must not read as a Gateforge refusal.
+        const responseHeaders: OutgoingHttpHeaders = { ...upstream.headers };
+        delete responseHeaders[SESSION_PROXY_REFUSAL_HEADER];
+        res.writeHead(status, responseHeaders);
         upstream.pipe(res);
       };
       const forwardHeaders: OutgoingHttpHeaders = { ...req.headers, host: proxyTargetUrl.host };

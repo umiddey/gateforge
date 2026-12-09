@@ -35,6 +35,13 @@ export const ATTESTATION_SCOPE_HEADER = 'x-gateforge-attestation-scope';
 /** Per-session credential header a test's own traffic presents to its session proxy (stripped before forwarding). */
 export const SESSION_PROXY_TOKEN_HEADER = 'x-gateforge-session-token';
 
+/**
+ * Marker header on a session proxy's OWN 403 refusal (never on a forwarded
+ * app response): the fixture fail-fasts the test on it instead of hanging
+ * to the test's timeout.
+ */
+export const SESSION_PROXY_REFUSAL_HEADER = 'x-gateforge-session-proxy-refusal';
+
 /** Evidence kinds the witness /records endpoint accepts (plan §5.3). */
 export const UI_ACTION_KIND = 'ui.action';
 export const UI_VISIBLE_RESULT_KIND = 'ui.visible-result';
