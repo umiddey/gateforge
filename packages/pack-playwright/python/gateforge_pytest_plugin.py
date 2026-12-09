@@ -186,7 +186,11 @@ def _resolve_session(test_id, worker_index):
     Polls ``POST /sessions/resolve`` briefly: the drain opens the
     session asynchronously after the ``testBegin`` spool event lands.
     Only an OPEN supervisor session answers; a never-opened or sealed
-    session 404s and keeps polling until the bound.
+    session 404s and keeps polling until the bound. A registered
+    session whose before-snapshots are still running answers 202
+    ``{"pending": true}`` with no credential — the poll keeps going and
+    the bound restarts, so it counts only time with no session
+    registered (plan 20261208_0505 P3g).
 
     Args:
         test_id: the runner test id the spool event carried.
@@ -201,6 +205,10 @@ def _resolve_session(test_id, worker_index):
             fail closed, never a silently unwitnessed "pass".
     """
     request = json.dumps({"testId": test_id, "workerIndex": worker_index}).encode("utf-8")
+    # The window counts only time with NO session registered: a 202
+    # ``{"pending": true}`` answer restarts it (plan 20261208_0505 P3g)
+    # — the snapshot's length is the consumer adapters' decision, never
+    # a number Gateforge guesses.
     deadline = time.monotonic() + SESSION_RESOLVE_TIMEOUT_SECONDS
     last_detail = "no answer"
     while time.monotonic() < deadline:
@@ -213,6 +221,9 @@ def _resolve_session(test_id, worker_index):
         try:
             with urllib.request.urlopen(call, timeout=5) as response:
                 body = json.loads(response.read().decode("utf-8"))
+            if isinstance(body, dict) and body.get("pending") is True:
+                deadline = time.monotonic() + SESSION_RESOLVE_TIMEOUT_SECONDS
+                continue
             if isinstance(body, dict) and body.get("sessionId"):
                 return body
             last_detail = "malformed resolve response"

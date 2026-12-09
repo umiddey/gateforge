@@ -70,6 +70,11 @@
 - **Fixed: observe finalize waits 5 s per observe claim of the test**,
   not 5 s in total, so a test with several slow adapter reads keeps its
   evidence.
+- **Fixed: a test whose observe adapters take longer than 5 s to list no
+  longer fails with `No supervisor-issued witness session`.** Playwright,
+  Cypress, Vitest and pytest tests wait while the witness reports the
+  session's before-snapshot still running. A session that was never
+  opened still fails after the same 5 s (Cypress 10 s).
 
 ## 0.25.1
 

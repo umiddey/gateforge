@@ -300,7 +300,11 @@ async function resolveSession(
 ): Promise<CypressSessionCredential> {
   const witnessUrl = env.witnessUrl as string;
   const runToken = env.runToken as string;
-  const deadline = Date.now() + SESSION_RESOLVE_TIMEOUT_MS;
+  // The window counts only time with NO session registered: a `202
+  // {pending: true}` answer (response.ok, so it reaches the ok branch)
+  // restarts it (plan 20261208_0505 P3g) — the snapshot's length is
+  // the consumer adapters' decision, never a number Gateforge guesses.
+  let deadline = Date.now() + SESSION_RESOLVE_TIMEOUT_MS;
   let lastDetail = 'no answer';
   while (Date.now() < deadline) {
     try {
@@ -310,7 +314,11 @@ async function resolveSession(
         body: JSON.stringify({ testId: identity.testId, workerIndex: 0 }),
       });
       if (response.ok) {
-        const body = (await response.json()) as Partial<CypressSessionCredential>;
+        const body = (await response.json()) as Partial<CypressSessionCredential> & { pending?: unknown };
+        if (body.pending === true) {
+          deadline = Date.now() + SESSION_RESOLVE_TIMEOUT_MS;
+          continue;
+        }
         if (typeof body.sessionId === 'string' && body.sessionId !== '') {
           return {
             sessionId: body.sessionId,

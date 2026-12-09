@@ -286,7 +286,11 @@ async function resolveCurrentSession(): Promise<SessionCredential> {
   // worker announces its own end (without an outcome — the reporter
   // alone states the verdict), so the drain can free the slot now.
   announceWorkerTestEnd(identity);
-  const deadline = Date.now() + SESSION_RESOLVE_TIMEOUT_MS;
+  // The window counts only time with NO session registered: a `202
+  // {pending: true}` answer (response.ok, so it reaches this branch)
+  // restarts it (plan 20261208_0505 P3g) — the snapshot's length is
+  // the consumer adapters' decision, never a number Gateforge guesses.
+  let deadline = Date.now() + SESSION_RESOLVE_TIMEOUT_MS;
   let lastDetail = 'no answer';
   while (Date.now() < deadline) {
     const response = await fetch(`${witnessUrl.replace(/\/$/, '')}/sessions/resolve`, {
@@ -295,7 +299,11 @@ async function resolveCurrentSession(): Promise<SessionCredential> {
       body: JSON.stringify({ testId: identity.testId, workerIndex: vitestWorkerSlot(identity.file) }),
     });
     if (response.ok) {
-      const body = (await response.json()) as Partial<SessionCredential>;
+      const body = (await response.json()) as Partial<SessionCredential> & { pending?: unknown };
+      if (body.pending === true) {
+        deadline = Date.now() + SESSION_RESOLVE_TIMEOUT_MS;
+        continue;
+      }
       if (typeof body.sessionId === 'string' && body.sessionId !== '') {
         const credential: SessionCredential = {
           sessionId: body.sessionId,

@@ -239,13 +239,15 @@ async function resolveSessionCredential(
         'that declare the same supervised-fixture contract',
     );
   }
-  const deadline = Date.now() + timeoutMs;
+  // The window counts only time with NO session registered; a pending
+  // answer restarts it (plan 20261208_0505 P3g, in the loop below).
+  let windowDeadline = Date.now() + timeoutMs;
   for (;;) {
     const resolved = await witness.resolveSession({
       testId: testInfo.testId,
       workerIndex: testInfo.workerIndex,
     });
-    if (resolved !== null) {
+    if (resolved !== null && !('pending' in resolved)) {
       if (resolved.testId !== testInfo.testId) {
         throw new Error(
           `session resolve returned testId '${resolved.testId}' for test '${testInfo.title}' ` +
@@ -254,7 +256,14 @@ async function resolveSessionCredential(
       }
       return resolved;
     }
-    if (Date.now() > deadline) {
+    if (resolved !== null) {
+      // `202 {pending: true}`: the session IS registered and its
+      // before-snapshot is still running (plan 20261208_0505 P3g) —
+      // restart the window, so it counts only time with NO session
+      // registered; the snapshot's length is the consumer adapters'
+      // decision, never a number this fixture guesses.
+      windowDeadline = Date.now() + timeoutMs;
+    } else if (Date.now() > windowDeadline) {
       throw new Error(
         `no open witness session for test '${testInfo.title}' (workerIndex ` +
           `${String(testInfo.workerIndex)}, testId '${testInfo.testId}'): the trusted supervisor ` +

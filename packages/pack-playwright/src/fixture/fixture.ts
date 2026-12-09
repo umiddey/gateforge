@@ -99,9 +99,19 @@ async function resolveSessionBounded(
   workerIndex: number,
   timeoutMs: number,
 ): Promise<SessionCredential | null> {
-  const deadline = Date.now() + timeoutMs;
+  // The window counts only time with NO session registered (plan
+  // 20261208_0505 P3g): a `202 {pending: true}` answer means the
+  // session IS registered and its before-snapshot is still running, so
+  // it restarts the window — the snapshot's length is the consumer's
+  // adapters' decision, never a number this fixture guesses.
+  let deadline = Date.now() + timeoutMs;
   let session = await witness.resolveSession({ testId, workerIndex });
-  while (session === null && Date.now() < deadline) {
+  while (session === null || 'pending' in session) {
+    if (session === null) {
+      if (Date.now() >= deadline) return null;
+    } else {
+      deadline = Date.now() + timeoutMs;
+    }
     await delay(100);
     session = await witness.resolveSession({ testId, workerIndex });
   }

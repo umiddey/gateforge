@@ -349,6 +349,17 @@ export interface SessionResolveResponse extends SessionCredential {
   openedTick: number;
 }
 
+/**
+ * `POST /sessions/open` and `POST /sessions/resolve` response while the
+ * session is REGISTERED but its before-snapshots are still running
+ * (plan 20261208_0505 P3g): it carries no credential — the once-only
+ * hand-out happens only when the session is ready — so callers wait
+ * and ask again. A pending answer is never cached and never seals.
+ */
+export interface SessionPendingResponse {
+  pending: true;
+}
+
 /** `POST /sessions/intervals/open` body: the fixture marks a UI-action observation interval. */
 export interface IntervalOpenRequest {
   sessionId: string;

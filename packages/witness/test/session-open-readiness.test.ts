@@ -9,14 +9,16 @@
  * stored.
  *
  * Three gates:
- *  - an identical re-open while the first open's snapshots are still
- *    running returns the SAME sessionId and mints no second session
- *    (the previous "register only after the snapshots" fix minted a
- *    second session plus proxy there — the orphan-session regression
- *    Main's review flagged);
- *  - /sessions/resolve refuses a not-ready session exactly like an
- *    unknown one (404) — the before-state must exist before the test
- *    acts (the plan's Forbidden invariant);
+ *  - an identical re-open of a pending session answers `202 {pending:
+ *    true}` AT ONCE (plan 20261208_0505 P3g) and mints no second
+ *    session; once the snapshots are stored the same re-open answers
+ *    200 with the SAME session (the previous "register only after the
+ *    snapshots" fix minted a second session plus proxy there — the
+ *    orphan-session regression Main's review flagged);
+ *  - /sessions/resolve answers a not-ready session `202 {pending:
+ *    true}`, never a credential — the before-state must exist before
+ *    the test acts (the plan's Forbidden invariant), and the fixture's
+ *    bounded wait keeps polling on the pending answer;
  *  - a DIFFERENT test's open on the same worker while the bound
  *    session is still not ready unbinds that abandoned session and
  *    opens immediately: the abandoned session's credential never
@@ -210,37 +212,36 @@ async function resolveSession(witness: WitnessHandle, testId: string, workerInde
 const wait = (ms: number): Promise<void> => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 
 describe('session open registers at once but resolves only when ready (plan P4 rework)', () => {
-  it('answers a re-open of a pending session with the SAME session and mints no second one', async () => {
+  it('answers an identical re-open of a pending session 202 at once, then 200 with the SAME session once ready', async () => {
     const witness = await startReadyWitness();
     const openBody = { testId: 're-open-pending', workerIndex: 0, claims: [SLOW_CLAIM, FAST_CLAIM] };
     const firstPromise = openSession(witness, openBody);
     // The first open is now REGISTERED but its before-snapshots are
     // still running (1.5 s slow list). Give the registration a beat,
     // then re-open the identical (worker, testId) pair — the drain's
-    // transport-loss retry shape.
+    // poll shape (plan 20261208_0505 P3g).
     await wait(200);
-    const reOpenPromise = openSession(witness, openBody);
-    // The re-open must NOT answer while the first open's snapshots run:
-    // it awaits the SAME readiness, never mints a second session. The
-    // real-timer probe is the subject (an early answer is the failure).
-    const stillPending = await Promise.race([
-      reOpenPromise.then(() => 'answered' as const),
-      wait(200).then(() => 'pending' as const),
-    ]);
-    expect(stillPending).toBe('pending');
-    const [first, reOpen] = await Promise.all([firstPromise, reOpenPromise]);
+    const reOpen = await openSession(witness, openBody);
+    // The pending re-open answers AT ONCE with no credential: the
+    // drain keeps polling while the snapshots run.
+    expect(reOpen.status).toBe(202);
+    expect(await reOpen.json()).toEqual({ pending: true });
+    const first = await firstPromise;
     expect(first.status).toBe(200);
-    expect(reOpen.status).toBe(200);
     const firstSession = sessionOf(await first.json());
-    const reOpenedSession = sessionOf(await reOpen.json());
-    expect(reOpenedSession.sessionId).toBe(firstSession.sessionId);
-    expect(reOpenedSession.sessionToken).toBe(firstSession.sessionToken);
     // Exactly ONE session exists: without an expected set the trace
     // keys every session by its own id, so a second mint would appear
     // as a second test entry (and a second session proxy with it).
     const trace = await fetch(`${witness.url}/runs/execution-trace`, { headers: supervisorHeaders() });
     expect(trace.status).toBe(200);
     expect(traceSessionIds(await trace.json())).toEqual([[firstSession.sessionId]]);
+    // Once ready, the identical re-open answers 200 with that one
+    // session — still no second mint after the pending answer.
+    const reOpened = await openSession(witness, openBody);
+    expect(reOpened.status).toBe(200);
+    const reOpenedSession = sessionOf(await reOpened.json());
+    expect(reOpenedSession.sessionId).toBe(firstSession.sessionId);
+    expect(reOpenedSession.sessionToken).toBe(firstSession.sessionToken);
     // Now that it is ready, the worker's resolve hands out that one
     // session.
     const resolved = await resolveSession(witness, 're-open-pending');
@@ -248,7 +249,7 @@ describe('session open registers at once but resolves only when ready (plan P4 r
     expect(sessionOf(await resolved.json()).sessionId).toBe(firstSession.sessionId);
   });
 
-  it('refuses resolve for a not-ready session exactly like an unknown one', async () => {
+  it('answers resolve for a not-ready session 202 pending, then 200 once ready', async () => {
     const witness = await startReadyWitness();
     const openPromise = openSession(witness, {
       testId: 'resolve-gated',
@@ -256,12 +257,14 @@ describe('session open registers at once but resolves only when ready (plan P4 r
       claims: [SLOW_CLAIM, FAST_CLAIM],
     });
     // The session is registered but its before-state does not exist
-    // yet: resolve must not hand it out (404, the unknown-session
-    // answer) — the fixture's bounded wait keeps polling instead of
-    // acting against a half-open session.
+    // yet: resolve answers `202 {pending: true}` (plan 20261208_0505
+    // P3g) — still no credential, so a fixture can never act against a
+    // half-open session; its bounded wait keeps polling on the pending
+    // answer instead of acting.
     await wait(200);
     const pendingResolve = await resolveSession(witness, 'resolve-gated');
-    expect(pendingResolve.status).toBe(404);
+    expect(pendingResolve.status).toBe(202);
+    expect(await pendingResolve.json()).toEqual({ pending: true });
     const opened = await openPromise;
     expect(opened.status).toBe(200);
     const session = sessionOf(await opened.json());

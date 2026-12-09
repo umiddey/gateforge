@@ -1,12 +1,14 @@
 /**
- * Proxy-allocation failure while an identical re-open waits (plan
- * 20261021_0030_gf_infra_visibility P4 finish, Main's 10:1x bullet
- * item 1): the session-open catch path unregisters the session when its
- * observation proxy cannot be allocated — and must settle the session's
- * readiness gate RESOLVED (never rejected: an unobserved rejection is
- * an unhandledRejection), so the concurrent re-open wakes and answers
- * the SAME failure. Before the fix the gate never settled and the
- * re-open hung forever.
+ * Proxy-allocation failure while an identical re-open is in flight
+ * (plan 20261021_0030_gf_infra_visibility P4 finish, Main's 10:1x
+ * bullet item 1, reworked by plan 20261208_0505 P3g): the session-open
+ * catch path unregisters the session when its observation proxy cannot
+ * be allocated — and settles the session's readiness gate RESOLVED
+ * (never rejected: an unobserved rejection is an unhandledRejection).
+ * Since P3g the concurrent identical re-open no longer awaits the
+ * gate: it answers `202 {pending: true}` at once, and a following
+ * re-open after the failure opens afresh and fails with the same bind
+ * failure.
  *
  * The ::1 loopback bind refusal is injected at the OS edge (the
  * `node:http` listen call) because a loopback bind failure cannot be
@@ -123,7 +125,7 @@ function errorOf(body: unknown): string {
 const wait = (ms: number): Promise<void> => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 
 describe('session open settles its readiness gate when the proxy allocation fails (plan P4 finish)', () => {
-  it('answers a re-open that waited behind a proxy allocation failure — no hang, never 200', async () => {
+  it('answers a re-open sent during a proxy allocation failure 202 pending; a following re-open fails again — no hang, never 200', async () => {
     const witness = await startProxyWitness();
     // Refuse the ::1 loopback bind 1.2 s in: by then the first open is
     // REGISTERED with its proxy allocation in flight — exactly the
@@ -141,11 +143,19 @@ describe('session open settles its readiness gate when the proxy allocation fail
       // The original open fails with the bind failure (500).
       expect(first.status).toBe(500);
       expect(errorOf(await first.json())).toMatch(/failed to bind/);
-      // The re-open woke on the SETTLED gate and mirrored the same
-      // failure — before the fix it awaited a promise nobody ever
-      // settled and hung until the runner's own timeout.
-      expect(reOpen.status).toBe(500);
-      expect(errorOf(await reOpen.json())).toMatch(/failed to bind/);
+      // The re-open sent while the allocation was in flight answers
+      // `202 {pending: true}` AT ONCE (plan 20261208_0505 P3g) — it no
+      // longer awaits the readiness gate, so it can neither hang nor
+      // mirror a failure it never waited for. Never 200.
+      expect(reOpen.status).toBe(202);
+      expect(await reOpen.json()).toEqual({ pending: true });
+      // A following re-open finds the failed session GONE (the catch
+      // path unregistered it) and opens afresh: the persistent bind
+      // refusal fails that open too, with the same 500 — still never
+      // 200, and no hang.
+      const afresh = await openSession(witness, openBody);
+      expect(afresh.status).toBe(500);
+      expect(errorOf(await afresh.json())).toMatch(/failed to bind/);
       expect(elapsedMs).toBeLessThan(10_000);
       // The failed session is gone: resolve refuses it like an unknown
       // one, and the worker slot is free.

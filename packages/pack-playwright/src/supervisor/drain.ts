@@ -56,7 +56,7 @@ import { CAUSE_NEXT_ACTIONS, type CauseCode } from '@gate-forge/core';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { WitnessRequestError } from '../fixture/witness-client.js';
-import type { SessionOpenResponse } from '../witness/types.js';
+import type { SessionOpenResponse, SessionPendingResponse } from '../witness/types.js';
 import { SupervisorClient, type SupervisorPathTiming } from './client.js';
 import { readFreezeRequest } from '../discovery/prepare-barrier.js';
 import {
@@ -386,7 +386,7 @@ const releaseReachedWaiters = (): void => {
       ...(event.project !== null ? { project: event.project } : {}),
       ...(event.claims !== undefined && event.claims.length > 0 ? { claims: event.claims } : {}),
     };
-    let opened: SessionOpenResponse;
+    let opened: SessionOpenResponse | SessionPendingResponse;
     try {
       opened = await client.openSession(openRequest);
     } catch (error) {
@@ -405,6 +405,26 @@ const releaseReachedWaiters = (): void => {
       // fails closed exactly like the unrecovered open.
       if (!(error instanceof WitnessRequestError) || error.status !== 0) throw error;
       opened = await client.openSession(openRequest);
+    }
+    if ('pending' in opened) {
+      // A pending answer means the session is REGISTERED but its
+      // before-snapshots are still running (plan 20261208_0505 P3g):
+      // the first open's response died with its transport (the 5 s
+      // client budget) and the recovery re-open answered 202. Keep
+      // sending the identical re-open every `pollMs` until the session
+      // is ready — the pending answer carries no credential, and a
+      // later re-open finds the session ready (200) or, for a
+      // persistent proxy failure, opens afresh and fails with 500 like
+      // any other open error (thrown, fail closed). The recursion is
+      // bounded by the witness's own snapshot bound: every adapter GET
+      // is capped (`adapterGet`), the runner's per-test timeout covers
+      // the wait, and the stall timeout ends the run.
+      const pollUntilReady = async (): Promise<SessionOpenResponse> => {
+        await new Promise((resolveSleep) => setTimeout(resolveSleep, pollMs));
+        const next = await client.openSession(openRequest);
+        return 'pending' in next ? pollUntilReady() : next;
+      };
+      opened = await pollUntilReady();
     }
     openByWorker.set(workerIndex, { sessionId: opened.sessionId, testId: event.testId, observeClaims });
   };

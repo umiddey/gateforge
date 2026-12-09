@@ -91,11 +91,6 @@ interface SupervisorTimingDocument {
   paths: Array<{ path: string; count: number; maxMs: number; nearBudget: number; budgetMs: number }>;
 }
 
-interface FailuresDocument {
-  schemaVersion: number;
-  failures: Array<{ logicalKey: string; title: string; message: string; kind: 'infra' | 'test' }>;
-}
-
 /** One OS-assigned free loopback port. */
 function freePort(): Promise<number> {
   // Executor form: this package's lib predates Promise.withResolvers.
@@ -559,67 +554,42 @@ describe('supervisor stress e2e through the real CLI (plan 20261021_0030_gf_infr
     expect(run.stderr, evidence).not.toMatch(/warning: \/sessions\/open/);
   });
 
-  it('fails the over-budget test as infra and the same-worker follower still opens (plan P4 rework)', { timeout: 240_000 }, async () => {
+  it('the slow-snapshot test and its same-worker follower both pass (plan 20261208_0505 P3g)', { timeout: 240_000 }, async () => {
     const slowTitle = 'slow adapter stalls the supervisor session';
     const followerTitle = 'next test on the same worker opens after the stall';
     const followerClaims = READ_CLAIMS.slice(1);
     const run = await runStressCase({
       titles: [slowTitle, followerTitle],
-      // The slow resource is claimed by the over-budget test ONLY: its
-      // snapshot round exceeds the 5 s budget, while the follower's own
-      // claims snapshot fast (plan P4 rework: the follower runs on the
-      // SAME worker, after the over-budget one — hence workers: 1).
+      // The slow resource is claimed by the slow-snapshot test ONLY: its
+      // list delay exceeds the 5 s open budget AND the drain's open plus
+      // one retry (~10 s), so a worker-only fix still fails here — the
+      // follower runs on the SAME worker right after it (workers: 1).
       mappedTitles: [
         { title: slowTitle, claims: READ_CLAIMS.slice(0, 1) },
         { title: followerTitle, claims: followerClaims },
       ],
-      delays: { accounts: 6_000, orders: 300, invoices: 300 },
+      delays: { accounts: 11_000, orders: 300, invoices: 300 },
       workers: 1,
     });
     const evidence = `stdout:\n${run.stdout}\nstderr:\n${run.stderr}`;
-    // The affected test fails and counts as INFRA on the finish line —
-    // never as a test failure — and the follower PASSES: the finish
-    // line counts exactly one failed (infra) test and one passed.
-    // Expectation updated by plan 20261021_0030_gf_infra_visibility P4
-    // rework: the second test was added to prove the abandoned-open
-    // recovery, so the line now also counts its pass.
-    expect(run.code, evidence).not.toBe(0);
-    expect(run.stderr, evidence).toContain('gateforge: run finished — 1 passed, 1 failed (1 infra, 0 test)');
-    // The follower was never 409-refused by the abandoned over-budget
-    // session and never lost its own session credential.
-    expect(run.stderr, evidence).not.toContain('already carries an open session');
-    expect(run.stderr, evidence).not.toContain(`No supervisor-issued witness session for ${followerTitle}`);
-    // The failure record carries the stable infra marker and kind —
-    // and belongs to the over-budget test ALONE: any follower failure
-    // (409 orphan refusal, missing session) is the regression this
-    // rework exists to prevent.
-    expect(run.failuresJson, evidence).not.toBeNull();
-    const failures = JSON.parse(run.failuresJson as string) as FailuresDocument;
-    expect(failures.schemaVersion, evidence).toBe(2);
-    expect(failures.failures, evidence).toHaveLength(1);
-    expect(failures.failures[0]?.kind, evidence).toBe('infra');
-    expect(failures.failures[0]?.message, evidence).toContain('[gateforge:infra]');
-    expect(failures.failures[0]?.logicalKey, evidence).toContain(slowTitle);
-    // The follower's own obligations are satisfied by its own session.
+    // The slow snapshot no longer fails anything: the drain re-opens
+    // while the witness reports the before-snapshot still running, and
+    // the fixture's resolve window only counts time with NO session
+    // registered (plan 20261208_0505 P3g). Both tests pass.
+    expect(run.code, evidence).toBe(0);
+    expect(run.report.summary?.blocking, evidence).toBe(0);
+    expect(run.stderr, evidence).toContain('gateforge: run finished — 2 passed, 0 failed (0 infra, 0 test)');
+    expect(run.stderr, evidence).not.toContain('No supervisor-issued witness session');
+    // Every observe obligation resolved: the slow list of the first
+    // test AND the follower's own claims.
     const satisfied = (run.report.verdicts ?? [])
       .filter((verdict) => verdict.verdict === 'satisfied')
       .map((verdict) => verdict.obligationId)
-      .sort();
-    expect(satisfied, evidence).toEqual([...followerClaims].sort());
-    // The near/over-budget warning names the path and its 5 s budget.
-    expect(run.stderr, evidence).toMatch(
-      /test-gates: warning: \/sessions\/open slowest \d+\.\d s of 5 s budget \(\d+ calls ≥ 80 %\)/,
-    );
-    // The timing summary counts exactly three opens: the over-budget
-    // call (recorded at its full budget), the drain's idempotent
-    // re-open recovery of it, and the follower's own open.
-    expect(run.supervisorTimingJson, evidence).not.toBeNull();
-    const timing = JSON.parse(run.supervisorTimingJson as string) as SupervisorTimingDocument;
-    const open = timing.paths.find((entry) => entry.path === '/sessions/open');
-    expect(open, evidence).toBeDefined();
-    expect(open?.count, evidence).toBe(3);
-    expect(open?.nearBudget, evidence).toBe(1);
-    expect(open?.maxMs, evidence).toBeGreaterThanOrEqual(5_000);
+      .toSorted();
+    expect(satisfied, evidence).toEqual([...READ_CLAIMS].toSorted());
+    // The near-budget warning may still print (the first open still
+    // aborts at its 5 s client budget and recovers through the re-open);
+    // asserted neither way (plan P3g).
   });
 
   it('opens the next same-worker test while a passed test finalize reads slowly (plan 20261208_0505 P3f)', { timeout: 240_000 }, async () => {

@@ -30,6 +30,7 @@ import type {
   SessionCloseResponse,
   SessionOpenRequest,
   SessionOpenResponse,
+  SessionPendingResponse,
   SessionReleaseRequest,
   SessionReleaseResponse,
   TwinShapesResponse,
@@ -112,9 +113,12 @@ export class SupervisorClient {
   /**
    * POST /sessions/open (fix 3): opens one test session on the
    * supervisor's behalf (drained from the runner's lifecycle spool).
+   * A session whose before-snapshots are still running answers
+   * `SessionPendingResponse` (plan 20261208_0505 P3g): no credential —
+   * the caller polls with the identical re-open until it is ready.
    */
-  async openSession(request: SessionOpenRequest): Promise<SessionOpenResponse> {
-    return this.request<SessionOpenResponse>('/sessions/open', request);
+  async openSession(request: SessionOpenRequest): Promise<SessionOpenResponse | SessionPendingResponse> {
+    return this.request<SessionOpenResponse | SessionPendingResponse>('/sessions/open', request);
   }
 
   /**

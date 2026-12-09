@@ -210,11 +210,7 @@ import {
 // TYPE-ONLY (see witness/browser.ts): the structural page surface, with
 // no runtime Playwright dependency in this package.
 import type { Page } from 'playwright';
-import {
-  SURFACE_DESCRIPTOR_VERSION,
-  validateSurface,
-  type SurfaceDescriptor,
-} from '../surface.js';
+import { validateSurface, type SurfaceDescriptor } from '../surface.js';
 import type {
   AdapterContext,
   BehaviorCatalogRequest,
@@ -231,7 +227,6 @@ import type {
   CaseExecutionState,
   EvidenceAdapter,
   ExpectedSetRequest,
-  ExpectedSetResponse,
   ExecutionTraceResponse,
   IssuedRecord,
   ObserveCollection,
@@ -257,6 +252,7 @@ import type {
   SessionIdentity,
   SessionOpenRequest,
   SessionPageOriginReport,
+  SessionPendingResponse,
   SessionReleaseRequest,
   SessionResolveRequest,
   SessionPageObserverRequest,
@@ -4142,24 +4138,19 @@ async function handleSessionOpen(
     if (open !== undefined && open.testId === testId) {
       // Idempotent re-open of the identical (worker, testId) session.
       // While the first open's before-snapshots are still running, the
-      // re-open awaits the SAME readiness instead of minting a second
-      // session + proxy (the drain's one retry on a transport failure
-      // — including the client timeout — depends on this staying a
-      // single session): one open per (worker, testId), one snapshot
-      // pass, no orphaned binding.
+      // re-open answers `202 {pending: true}` AT ONCE (plan
+      // 20261208_0505 P3g): the drain keeps polling while the snapshot
+      // round runs, and the hand-out stays once-only (resolve gates on
+      // readiness). A later identical re-open finds the session ready
+      // (200 below) or gone and opens afresh — a persistent proxy
+      // failure then fails again with 500. The FIRST open still awaits
+      // its own snapshots before answering, so the drain never sees a
+      // lifecycle end before the session is ready, and
+      // close/release/finalize keep awaiting the gate unchanged.
       if (open.snapshotReady !== null) {
-        await open.snapshotReady;
-        // The gate also settles when the session DIED unregistered (its
-        // proxy allocation failed, or a different test claimed this
-        // worker mid-round): re-check before answering and mirror the
-        // original open's failure — a 200 session view here would hand
-        // out a credential that can never work (plan P4 finish item 1).
-        if (state.sessions.get(open.sessionId) !== open) {
-          throw new HttpError(
-            500,
-            `session open failed: ${open.openFailure ?? 'the session was unregistered while its before-snapshots were still running'}`,
-          );
-        }
+        const pending: SessionPendingResponse = { pending: true };
+        sendJson(res, 202, pending);
+        return;
       }
       sendJson(res, 200, sessionView(state, open));
       return;
@@ -4255,8 +4246,10 @@ async function handleSessionOpen(
     outcome: null,
     // Why the session died UNREGISTERED (plan P4 finish): the proxy
     // allocation failure message, or the abandonment reason when a
-    // different test claimed the worker mid-round. Null while alive; a
-    // re-open that waited on the gate answers with exactly this.
+    // different test claimed the worker mid-round. Null while alive;
+    // diagnostics only — since plan 20261208_0505 P3g a re-open never
+    // mirrors it (a pending re-open answers 202 at once, and a later
+    // one opens afresh and fails on its own allocation).
     openFailure: null,
     intervals: new Map(),
     // Filled below: the session's DEDICATED observation-proxy ports, one
@@ -4292,12 +4285,13 @@ async function handleSessionOpen(
   };
   // Registration happens IMMEDIATELY (plan 20261021_0030_gf_infra_
   // visibility P4 rework): an identical (worker, testId) re-open must
-  // find this session and await its readiness — minting a second
-  // session + proxy for the drain's one retry orphans the first binding
-  // and can 409 the worker's next test. The session is still NOT
-  // hand-out-able until its before-state exists: /sessions/resolve
-  // refuses a not-ready session exactly like an unknown one (404), so a
-  // fixture can never act against a half-open session.
+  // find this session and answer `202 {pending: true}` for it (plan
+  // 20261208_0505 P3g) — minting a second session + proxy for the
+  // drain's retries orphans the first binding and can 409 the worker's
+  // next test. The session is still NOT hand-out-able until its
+  // before-state exists: /sessions/resolve answers a not-ready session
+  // 202 pending (no credential), so a fixture can never act against a
+  // half-open session.
   state.sessions.set(sessionId, session);
   state.workerSessions.set(workerIndex, sessionId);
   try {
@@ -4316,11 +4310,12 @@ async function handleSessionOpen(
     // a session that no open can ever return, and fail the request as
     // before. Snapshots themselves never throw (a failing resource
     // stores its error snapshot), so this is proxy-allocation failure
-    // surface only. The readiness gate settles RESOLVED — never
-    // rejected: an unobserved rejection is an unhandledRejection — so a
-    // concurrent re-open awaiting it wakes into the unregistered
-    // re-check below and answers this same failure instead of hanging
-    // forever (plan P4 finish item 1).
+    // surface only. The readiness gate still settles RESOLVED — never
+    // rejected: an unobserved rejection is an unhandledRejection. Since
+    // plan 20261208_0505 P3g nothing awaits it (a concurrent identical
+    // re-open answers 202 pending at once, and a LATER re-open finds
+    // the session unregistered here and opens afresh), but the settle
+    // keeps the gate from leaking an unsettled promise.
     session.openFailure = error instanceof Error ? error.message : String(error);
     state.observeSnapshots.delete(sessionId);
     state.sessions.delete(sessionId);
@@ -4754,15 +4749,21 @@ async function handleSessionResolve(
   const sessionId = state.workerSessions.get(workerIndex);
   const session = sessionId === undefined ? undefined : state.sessions.get(sessionId);
   if (
-    session === undefined ||
-    session.status !== 'open' ||
-    session.testId !== testId ||
-    // Readiness gate (plan P4): a session whose before-snapshots are
-    // still running is handed out to NO ONE — the fixture polls and
-    // gets the same 404 shape an unknown session produces, until the
-    // snapshot pass stores the before-state.
+    session !== undefined &&
+    session.status === 'open' &&
+    session.testId === testId &&
+    // Pending gate (plan 20261208_0505 P3g): a REGISTERED session whose
+    // before-snapshots are still running answers `202 {pending: true}`
+    // — no credential, `resolved` stays false (the once-only hand-out
+    // below is unchanged) — so a resolver's bounded wait counts only
+    // time with NO session registered. Every other miss stays 404.
     session.snapshotReady !== null
   ) {
+    const pending: SessionPendingResponse = { pending: true };
+    sendJson(res, 202, pending);
+    return;
+  }
+  if (session === undefined || session.status !== 'open' || session.testId !== testId) {
     sendJson(res, 404, {
       error:
         `no open session for (workerIndex ${String(workerIndex)}, testId '${testId}'); the ` +

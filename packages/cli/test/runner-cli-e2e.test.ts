@@ -172,8 +172,25 @@ trustedInternalEntryPoints: []
 internalRules: []
 `;
 
-/** Reviewed evidence adapter for tenant.accounts (the witness binds it). */
-const ADAPTER = `export default {
+/**
+ * Reviewed evidence adapter for tenant.accounts (the witness binds it).
+ * The optional list delay (plan 20261208_0505 P3g) is a literal in the
+ * generated module, not an env read: the runner e2e runs the CLI
+ * IN-PROCESS (`runCli`), whose `io.env` never reaches `process.env` —
+ * and the witness child inherits `process.env` — so an env-var delay
+ * would silently never apply. It targets the adapter's FIRST list —
+ * the session-open before-snapshot the witness runs itself, which is
+ * P3g's subject: a non-zero delay makes that snapshot run past the
+ * supervisor's 5 s open budget, the case the pending re-open must
+ * survive. Later lists (a create claim's after-list at finalize) stay
+ * fast: a slow finalize is plan P3f's subject, bounded by its own
+ * per-claim budget — an always-slow list would exceed it for a
+ * one-claim test and abort the finalize, a different bug than P3g's.
+ */
+function adapterSource(listDelayMs: number): string {
+  return `const lists = { count: 0 };
+const delayMs = ${JSON.stringify(listDelayMs)};
+export default {
   async read(ctx, id) {
     const res = await ctx.get('/api/accounts/' + encodeURIComponent(String(id)));
     if (res.status === 404) return null;
@@ -181,6 +198,13 @@ const ADAPTER = `export default {
     return res.json();
   },
   async list(ctx) {
+    // Deliberate real-timer wait (plan 20261208_0505 P3g): the delay IS
+    // the awaited condition — the before-snapshot must take this long,
+    // which deterministic timers cannot produce inside the witness
+    // process (rule exception, named). First list only (see above).
+    if (lists.count++ === 0 && delayMs > 0) {
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, delayMs));
+    }
     const res = await ctx.get('/api/accounts');
     if (res.status !== 200) throw new Error('adapter list failed: HTTP ' + res.status);
     const body = await res.json();
@@ -200,6 +224,10 @@ const ADAPTER = `export default {
   },
 };
 `;
+}
+
+/** The shared fast adapter (no list delay): every repo installs it unless overridden. */
+const ADAPTER = adapterSource(0);
 
 /**
  * The example backend (plain node http; the surface the observe adapter
@@ -724,6 +752,10 @@ describe('vitest+supertest through the real CLI', () => {
           'app.cjs': APP,
           'vitest.config.mjs': VITEST_CONFIG,
           'tests/green.test.mjs': VITEST_GREEN,
+          // The green run's adapter lists for 11 s (plan 20261208_0505
+          // P3g): the session's before-snapshot runs past the 5 s open
+          // budget and the run must still seal its receipt.
+          '.gateforge/adapters/tenant.accounts.mjs': adapterSource(11_000),
         },
         testMapYml('vitest', 'tests/green.test.mjs', ['creates account through the session proxy']),
       );
@@ -881,6 +913,10 @@ describe.skipIf(PYTHON === '')('pytest+httpx through the real CLI', () => {
         {
           'app.cjs': APP,
           'tests/test_green.py': PYTEST_GREEN,
+          // The green run's adapter lists for 11 s (plan 20261208_0505
+          // P3g): the session's before-snapshot runs past the 5 s open
+          // budget and the run must still seal its receipt.
+          '.gateforge/adapters/tenant.accounts.mjs': adapterSource(11_000),
         },
         testMapYml('pytest', 'tests/test_green.py', ['test_creates_account']),
       );
@@ -1063,6 +1099,10 @@ describe.skipIf(CYPRESS_BIN === '')('cypress through the real CLI', () => {
           'app.cjs': APP,
           'cypress.config.cjs': CYPRESS_CONFIG,
           'cypress/e2e/green.cy.js': CYPRESS_GREEN,
+          // The green run's adapter lists for 11 s (plan 20261208_0505
+          // P3g): above the 10 s Cypress resolve window, so only the
+          // pending-aware fix lets the run seal its receipt.
+          '.gateforge/adapters/tenant.accounts.mjs': adapterSource(11_000),
         },
         testMapYml('cypress', 'cypress/e2e/green.cy.js', ['accounts', 'creates account through the session proxy']),
       );
