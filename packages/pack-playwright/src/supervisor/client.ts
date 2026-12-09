@@ -182,8 +182,20 @@ export class SupervisorClient {
    * `notes` — never satisfaction, never a throw beyond transport/
    * auth failures.
    */
-  async finalizeObserve(request: ObserveFinalizeRequest): Promise<ObserveFinalizeResponse> {
-    return this.request<ObserveFinalizeResponse>('/observe/finalize', request);
+  async finalizeObserve(
+    request: ObserveFinalizeRequest,
+    observeClaims: number,
+  ): Promise<ObserveFinalizeResponse> {
+    // The witness runs one serial adapter call per observe claim: the
+    // wait scales with the session's declared claims, the same shape as
+    // sweepPages' per-page budget. A slow finalize never rides the
+    // worker path (the drain frees the slot first), so this bounds
+    // only stop().
+    return this.request<ObserveFinalizeResponse>(
+      '/observe/finalize',
+      request,
+      this.timeoutMs * Math.max(1, observeClaims),
+    );
   }
 
   /**

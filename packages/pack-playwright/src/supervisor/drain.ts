@@ -75,6 +75,8 @@ export const DEFAULT_DRAIN_POLL_MS = 50;
 interface OpenSlot {
   sessionId: string;
   testId: string;
+  /** How many of the begin's claims are observe obligations; the finalize wait scales per claim. */
+  observeClaims: number;
 }
 
 /**
@@ -219,6 +221,11 @@ export function startSupervisorSpoolDrain(options: {
   const intentsFile = persistenceIntentsPathFor(options.stateDir, options.runId);
   const pollMs = options.pollMs ?? DEFAULT_DRAIN_POLL_MS;
   const openByWorker = new Map<number, OpenSlot>();
+  // The declared observe obligations as one Set, built once: each
+  // begin's claims are matched against it to size that session's
+  // finalize budget, and non-empty means the run observes at all.
+  const observeObligationSet = new Set(options.observeObligations ?? []);
+  const observing = observeObligationSet.size > 0;
   // Begins that arrived while their worker slot was still busy with an
   // EARLIER test. A runner announces the next test's begin from the
   // worker (prompt) while the previous test's end travels through the
@@ -244,7 +251,10 @@ export function startSupervisorSpoolDrain(options: {
   // runner's reporter still owes the OUTCOME that confirms the seal.
   // `outcome` is the one the supervisor already sealed, so a second,
   // different outcome for the same test is a conflict, not a re-seal.
-  const awaitingOutcome = new Map<string, { sessionId: string; outcome: string | null }>();
+  const awaitingOutcome = new Map<
+    string,
+    { sessionId: string; outcome: string | null; observeClaims: number }
+  >();
   const conflicts: string[] = [];
   const intentFailures: string[] = [];
   const observeNotes: string[] = [];
@@ -363,6 +373,11 @@ const releaseReachedWaiters = (): void => {
       );
       return;
     }
+    // The session's finalize budget scales per observe claim this begin
+    // declared (SupervisorClient.finalizeObserve).
+    const observeClaims = (event.claims ?? [])
+      .filter((claim) => observeObligationSet.has(claim))
+      .length;
     const openRequest = {
       testId: event.testId,
       workerIndex,
@@ -391,7 +406,7 @@ const releaseReachedWaiters = (): void => {
       if (!(error instanceof WitnessRequestError) || error.status !== 0) throw error;
       opened = await client.openSession(openRequest);
     }
-    openByWorker.set(workerIndex, { sessionId: opened.sessionId, testId: event.testId });
+    openByWorker.set(workerIndex, { sessionId: opened.sessionId, testId: event.testId, observeClaims });
   };
 
   /**
@@ -445,9 +460,9 @@ const releaseReachedWaiters = (): void => {
    * obligation stays blocking through verdicts).
    */
   const finalizeObserveQuietly = async (slot: OpenSlot): Promise<void> => {
-    if (options.observeObligations === undefined || options.observeObligations.length === 0) return;
+    if (!observing) return;
     try {
-      const result = await client.finalizeObserve({ sessionId: slot.sessionId });
+      const result = await client.finalizeObserve({ sessionId: slot.sessionId }, slot.observeClaims);
       for (const done of result.finalized) {
         console.warn(
           `[gateforge] observe finalized '${done.obligationId}' (${
@@ -481,7 +496,11 @@ const releaseReachedWaiters = (): void => {
   const releaseQuietly = async (slot: OpenSlot): Promise<void> => {
     try {
       await client.releaseSession({ sessionId: slot.sessionId });
-      awaitingOutcome.set(slot.testId, { sessionId: slot.sessionId, outcome: null });
+      awaitingOutcome.set(slot.testId, {
+        sessionId: slot.sessionId,
+        outcome: null,
+        observeClaims: slot.observeClaims,
+      });
     } catch (error) {
       const message =
         `supervisor session release failed for test '${slot.testId}': ` +
@@ -540,7 +559,32 @@ const releaseReachedWaiters = (): void => {
         }
         // Observe finalize BEFORE seal (finalize requires an unsealed
         // session), and only for passed tests — failed/crashed work
-        // gets no evidence, and its claim stays blocking.
+        // gets no evidence, and its claim stays blocking. Any runner
+        // whose outcome end IS the lifecycle end (no worker-side end:
+        // Playwright's reporter, Cypress's plugin) reaches this branch
+        // with the slot still OPEN: in an observe run a PASSED end
+        // frees the worker slot NOW and moves the finalize→seal OFF the
+        // critical path (like the released path below) — a finalize
+        // that resolves adapter reads over HTTP can outlast the next
+        // test's 5 s session wait, although nothing is wrong with it.
+        if (event.outcome === 'passed' && observing) {
+          await releaseQuietly(slot);
+          const awaiting = awaitingOutcome.get(event.testId);
+          if (awaiting !== undefined) {
+            awaiting.outcome = event.outcome;
+            const slotOutcome = event.outcome;
+            enqueueOutcomeChain(async () => {
+              await finalizeObserveQuietly(slot);
+              await sealQuietly(slot, slotOutcome);
+            });
+            // The slot is free again: open whatever begin waited for it.
+            await openNextPending(event.workerIndex);
+            return;
+          }
+          // The release was refused (releaseQuietly already recorded
+          // the conflict): the session keeps its slot, so the inline
+          // finalize→seal below stands unchanged.
+        }
         if (event.outcome === 'passed') {
           await finalizeObserveQuietly(slot);
         }
@@ -571,7 +615,11 @@ const releaseReachedWaiters = (): void => {
         // which resolves adapter reads over HTTP and can outlast the
         // next test's 5 s session wait. Finalize still precedes seal
         // for this session inside the queued chain.
-        const releasedSlot: OpenSlot = { sessionId: released.sessionId, testId: event.testId };
+        const releasedSlot: OpenSlot = {
+          sessionId: released.sessionId,
+          testId: event.testId,
+          observeClaims: released.observeClaims,
+        };
         const releasedOutcome = event.outcome;
         enqueueOutcomeChain(async () => {
           if (releasedOutcome === 'passed') {

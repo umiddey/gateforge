@@ -62,6 +62,14 @@
 - **Fixed: `test-gates --workers` above 1 and `--schedule` are refused
   for runners other than Playwright**, which never used them: no runner
   seals a value its run did not act on.
+- **Fixed: a passed test's observe finalize no longer holds up the next
+  test on the same worker.** Runners that send no worker-side end
+  (Playwright, Cypress) used to run the finalize inline on the worker's
+  chain; a slow finalize used to fail that next test with
+  `No supervisor-issued witness session`.
+- **Fixed: observe finalize waits 5 s per observe claim of the test**,
+  not 5 s in total, so a test with several slow adapter reads keeps its
+  evidence.
 
 ## 0.25.1
 

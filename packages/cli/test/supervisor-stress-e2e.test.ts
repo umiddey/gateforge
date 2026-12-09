@@ -47,7 +47,7 @@ import { describe, expect, it, afterAll } from 'vitest';
 import { withTempRepo, type TempRepo } from '@gate-forge/core';
 import { startAttestationProxy, stripGateforgeAmbient } from '@gate-forge/pack-playwright';
 import { trustedPolicyDigestForConfig } from '../src/execution.js';
-import { loadConfigAt, VERIFIER_KEY_FILE_ENV } from '../src/commands/common.js';
+import { loadConfigAt } from '../src/commands/common.js';
 import {
   cleanupWitnessedFixture,
   FINGERPRINT,
@@ -60,9 +60,11 @@ import {
 const CLI_BIN = join(ROOT, 'packages/cli/bin/gateforge.js');
 /** The environment name every stress adapter reads its list delay from. */
 const DELAY_ENV = 'GATEFORGE_STRESS_LIST_DELAY_MS';
+/** The environment name every stress adapter reads its finalize read delay from. */
+const READ_DELAY_ENV = 'GATEFORGE_STRESS_READ_DELAY_MS';
 /** The per-resource delay env: each adapter reads its OWN resource's variable. */
-function delayEnv(resource: string): string {
-  return `${DELAY_ENV}_${resource.toUpperCase()}`;
+function delayEnv(base: string, resource: string): string {
+  return `${base}_${resource.toUpperCase()}`;
 }
 /** The observe resources the stress fixture declares. */
 const RESOURCES = ['accounts', 'orders', 'invoices'] as const;
@@ -202,9 +204,14 @@ function adapterSource(resource: string): string {
 // list delay reads the resource's environment variable: the stress
 // suite slows the witness's own session-open snapshot on purpose (plan
 // 20261021_0030_gf_infra_visibility P4).
-const DELAY_MS = Number(process.env[${JSON.stringify(delayEnv(resource))}] ?? '0');
+const DELAY_MS = Number(process.env[${JSON.stringify(delayEnv(DELAY_ENV, resource))}] ?? '0');
+const READ_DELAY_MS = Number(process.env[${JSON.stringify(delayEnv(READ_DELAY_ENV, resource))}] ?? '0');
 export default {
   async read(ctx, id) {
+    // Deliberate real-timer wait: the finalize read delay under test
+    // (plan 20261208_0505_gf_sealed_multi_worker_test_gates P3f) also
+    // arrives from the environment.
+    if (READ_DELAY_MS > 0) await new Promise((resolveSleep) => setTimeout(resolveSleep, READ_DELAY_MS));
     const res = await ctx.get('/api/${resource}/' + encodeURIComponent(String(id)));
     if (res.status === 404) return null;
     if (res.status !== 200) throw new Error('adapter read failed: HTTP ' + res.status);
@@ -450,6 +457,8 @@ async function runStressCase(options: {
   titles: readonly string[];
   mappedTitles: ReadonlyArray<{ title: string; claims: readonly string[] }> | null;
   delays: Record<(typeof RESOURCES)[number], number>;
+  /** Optional per-resource finalize read delay (plan …P3f): each adapter's `read()` waits for it. */
+  readDelays?: Partial<Record<(typeof RESOURCES)[number], number>>;
   workers: number;
 }): Promise<{
   code: number | null;
@@ -475,7 +484,14 @@ async function runStressCase(options: {
       repo.git(['add', 'src/accounts.js']);
       const run = await runGates(repo, {
         ...keyEnv,
-        ...Object.fromEntries(RESOURCES.map((resource) => [delayEnv(resource), String(options.delays[resource])])),
+        ...Object.fromEntries(
+          RESOURCES.map((resource) => [delayEnv(DELAY_ENV, resource), String(options.delays[resource])]),
+        ),
+        ...(options.readDelays === undefined
+          ? {}
+          : Object.fromEntries(
+              RESOURCES.map((resource) => [delayEnv(READ_DELAY_ENV, resource), String(options.readDelays?.[resource] ?? 0)]),
+            )),
         GATEFORGE_APP_BASE_URL: proxy.url,
         GATEFORGE_TARGET_BASE_URL: proxy.url,
         GATEFORGE_TARGET_FINGERPRINT: FINGERPRINT,
@@ -604,5 +620,46 @@ describe('supervisor stress e2e through the real CLI (plan 20261021_0030_gf_infr
     expect(open?.count, evidence).toBe(3);
     expect(open?.nearBudget, evidence).toBe(1);
     expect(open?.maxMs, evidence).toBeGreaterThanOrEqual(5_000);
+  });
+
+  it('opens the next same-worker test while a passed test finalize reads slowly (plan 20261208_0505 P3f)', { timeout: 240_000 }, async () => {
+    const slowFinalizeTitle = 'slow finalize reads its claims after passing';
+    const followerTitle = 'next test on the same worker opens during the finalize';
+    const run = await runStressCase({
+      titles: [slowFinalizeTitle, followerTitle],
+      // The slow resources are claimed by the slow-finalize test ONLY:
+      // its finalize makes one serial adapter read per claim (2 × 3 s
+      // ≈ 6 s, inside the new 2 × 5 s per-claim budget), while the
+      // follower's own claim snapshots through a slow LIST at open
+      // (≈ 3 s, inside its 5 s open budget) — hence workers: 1, the
+      // follower runs on the SAME worker right after the slow-finalize
+      // test.
+      mappedTitles: [
+        { title: slowFinalizeTitle, claims: READ_CLAIMS.slice(0, 2) },
+        { title: followerTitle, claims: READ_CLAIMS.slice(2) },
+      ],
+      delays: { accounts: 0, orders: 0, invoices: 3_000 },
+      readDelays: { accounts: 3_000, orders: 3_000, invoices: 0 },
+      workers: 1,
+    });
+    const evidence = `stdout:\n${run.stdout}\nstderr:\n${run.stderr}`;
+    // Fully green gate: the slow finalize resolved inside its per-claim
+    // budget OFF the worker path, so both tests passed with no abort
+    // and no lost session credential. Behind the inline drain the
+    // finalize aborted at its fixed 5 s budget ("The operation was
+    // aborted") and the follower failed "No supervisor-issued witness
+    // session for" (its begin waited behind the whole finalize).
+    expect(run.code, evidence).toBe(0);
+    expect(run.report.summary?.blocking, evidence).toBe(0);
+    expect(run.stderr, evidence).toContain('gateforge: run finished — 2 passed, 0 failed (0 infra, 0 test)');
+    expect(run.stderr, evidence).not.toContain('The operation was aborted');
+    expect(run.stderr, evidence).not.toContain('No supervisor-issued witness session for');
+    // All three observe obligations resolved: the two slow reads of the
+    // first test AND the follower's slow-snapshot claim.
+    const satisfied = (run.report.verdicts ?? [])
+      .filter((verdict) => verdict.verdict === 'satisfied')
+      .map((verdict) => verdict.obligationId)
+      .toSorted();
+    expect(satisfied, evidence).toEqual([...READ_CLAIMS].toSorted());
   });
 });
