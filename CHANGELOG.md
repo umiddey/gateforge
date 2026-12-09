@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.27.0
+
+- **Changed: under test-gates, every pytest test now resolves its own
+  witness session at setup** (an autouse fixture in the pack plugin),
+  not only tests that use `gateforge_session`/`gateforge_http`. A test
+  that never touches a gateforge fixture can no longer have its session
+  claimed by another test's leftover thread or timer with no contest:
+  the second claim now meets the owner's resolve, the witness refuses
+  it 409 and seals the session `credential-contested`, which blocks the
+  run (`RUN_INCOMPLETE`).
+
 ## 0.26.0
 
 - **Added: sealed multi-worker `test-gates` runs — `--workers <n>` and
