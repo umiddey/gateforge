@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.27.1
+
+- **Fixed: under `--workers`, a test that starts on a fresh worker (for
+  example after a failure) no longer waits for other tests'
+  server-persistence checks before its witness session opens.**
+- **Fixed: closing an observed page while one of its requests is still
+  in flight now ends the page's settle wait at once with the same
+  unsettled verdict the 15 s deadline gives, instead of holding the
+  worker for the full 15 s.**
+
 ## 0.27.0
 
 - **Changed: under test-gates, every Vitest test now resolves its own

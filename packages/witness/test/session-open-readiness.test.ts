@@ -40,6 +40,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { startWitness, type WitnessHandle } from '../src/witness/server.js';
+import { observePageBrowser } from '../src/witness/page-observer.js';
+import type { ObservedPageVisit, PageVisitVerdict } from '../src/witness/page-observation.js';
 import { ENV_FINGERPRINT_HEADER, RUN_HEADER, VERIFIER_HEADER } from '../src/constants.js';
 
 /** A started loopback fingerprint target and its closer. */
@@ -483,4 +485,117 @@ describe('session open registers at once but resolves only when ready (plan P4 r
     // final 200 (the snapshot round outlasted the beat period).
     expect(answer.beats).toBeGreaterThanOrEqual(1);
   });
+});
+
+/**
+ * Page-observer settle loop (plan 20261210_0413 P3, cause H2b): an
+ * observed page whose app fetch is still in flight can never finish it
+ * once the page closes, yet the settle loop held the full
+ * ENGINE_PAGE_VISIT_API_SETTLE_TIMEOUT_MS (15 s) bound — the wait the
+ * same worker's next session open sits behind, because the release/seal
+ * teardown awaits the observer close. The settle loop runs inside
+ * observePageBrowser on a real CDP-attached chromium page, which the
+ * startWitness harness above never starts (no engine browser), so this
+ * gate drives the observer unit directly — real chromium, real held app
+ * request, real timers: the subject IS the wall-clock bound (rule
+ * exception, named per the test-timer rule).
+ */
+
+/** Loopback app: `/` serves a page firing a held fetch; `/api/held` never answers. */
+async function startHeldApp(): Promise<{
+  url: string;
+  cdpPort: number;
+  stop: () => Promise<void>;
+}> {
+  const server: Server = createServer((req, res) => {
+    if (req.url === '/api/held') return; // held: the socket stays open, no answer ever ships
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><body><script>fetch("/api/held").catch(() => {});</script></body></html>');
+  });
+  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+  const address = server.address();
+  if (address === null || typeof address === 'string') throw new Error('held app failed to bind');
+  const url = `http://127.0.0.1:${String(address.port)}`;
+  // A free CDP port for chromium's --remote-debugging-port (grabbed and
+  // released; the browser binds it next).
+  const cdpPort = await new Promise<number>((resolvePort, rejectPort) => {
+    const probe = createServer();
+    probe.once('error', rejectPort);
+    probe.listen(0, '127.0.0.1', () => {
+      const probeAddress = probe.address();
+      if (probeAddress === null || typeof probeAddress === 'string') {
+        rejectPort(new Error('cdp port probe failed to bind'));
+        return;
+      }
+      probe.close(() => resolvePort(probeAddress.port));
+    });
+  });
+  return {
+    url,
+    cdpPort,
+    stop: () =>
+      new Promise<void>((resolveClose) => {
+        server.closeAllConnections();
+        server.close(() => resolveClose());
+      }),
+  };
+}
+
+describe('page observer settle loop ends at once when the observed page closes', () => {
+  it('closing an observed page with a fetch still in flight ends its settle wait at once with the deadline verdict', async () => {
+    const held = await startHeldApp();
+    const { chromium } = await import('playwright');
+    const browser = await chromium.launch({
+      headless: true,
+      args: [`--remote-debugging-port=${String(held.cdpPort)}`],
+    });
+    try {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      const visits: Array<{ visit: ObservedPageVisit; verdict: PageVisitVerdict }> = [];
+      const observer = await observePageBrowser({
+        debuggingPort: held.cdpPort,
+        pages: [{ id: 'held', path: '/' }],
+        errorMarkers: [],
+        appOrigins: [held.url],
+        isProxiedExchange: () => false,
+        quietMs: 20,
+        onVisit: (visit, verdict) => {
+          visits.push({ visit, verdict });
+        },
+      });
+      const heldRequest = page.waitForRequest(/\/api\/held/);
+      await page.goto(`${held.url}/`);
+      // The page's script fires the held fetch; the settle body is now
+      // inside its bounded wait (quietMs 20 elapsed long before the
+      // 15 s bound can).
+      await heldRequest;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      // The fixture's own page close, then the seal teardown's observer
+      // close: today the settle wait holds the close for the whole
+      // bound even though the closed page can never finish the fetch.
+      await page.close();
+      const closedAt = performance.now();
+      await observer.close();
+      const elapsedMs = performance.now() - closedAt;
+      // The wait must end AT ONCE with the outcome the deadline gives:
+      // the fetch grades unsettled (fail closed) — the same verdict the
+      // 15 s deadline would produce — instead of holding the session's
+      // release/seal teardown for the whole bound.
+      expect(elapsedMs).toBeLessThan(1_000);
+      expect(visits.length).toBe(1);
+      const [firstVisit] = visits;
+      if (firstVisit === undefined) throw new Error('expected one visit');
+      expect(firstVisit.visit.apiRequestsSettled).toBe(false);
+      expect(firstVisit.verdict.pageId).toBe('held');
+      expect(firstVisit.verdict.loads.satisfied).toBe(false);
+      expect(firstVisit.verdict.loads.refusalReasons).toContain('PAGE_API_UNSETTLED');
+      expect(firstVisit.verdict.dataOk.satisfied).toBe(false);
+      expect(firstVisit.verdict.dataOk.refusalReasons).toContain('PAGE_API_UNSETTLED');
+      await context.close();
+    } finally {
+      await browser.close();
+      await held.stop();
+    }
+  }, 30_000);
 });
