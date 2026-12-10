@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.27.0
+
+- **Changed: under test-gates, every Vitest test now resolves its own
+  witness session before its body** — the pack reporter adds a
+  per-test setup file to each project (`onInit`), which starts the
+  resolve before the body runs; tests that use `gateforgeSupertest`
+  join the same in-flight resolve. A test that never touches the
+  helper can no longer have its session claimed by a sibling's
+  leftover timer or a `test.concurrent` sibling with no contest: the
+  second claim now meets the owner's resolve, the witness refuses it
+  409 and seals the session `credential-contested`, which blocks the
+  run (`RUN_INCOMPLETE`). New effect: a `test.concurrent` test whose
+  file slot a sibling holds for more than 5 s now fails closed
+  (`witness-session-unresolved`, failing that test) instead of running
+  unwitnessed.
+- **Changed: under test-gates, every pytest test now resolves its own
+  witness session at setup** (an autouse fixture in the pack plugin),
+  not only tests that use `gateforge_session`/`gateforge_http`. A test
+  that never touches a gateforge fixture can no longer have its session
+  claimed by another test's leftover thread or timer with no contest:
+  the second claim now meets the owner's resolve, the witness refuses
+  it 409 and seals the session `credential-contested`, which blocks the
+  run (`RUN_INCOMPLETE`).
+
 ## 0.26.0
 
 - **Added: sealed multi-worker `test-gates` runs — `--workers <n>` and

@@ -190,9 +190,11 @@ export class VitestRunnerAdapter implements RunnerAdapter<VitestJsonReport | nul
 
   /**
    * Job 2: the per-test tag. The pack's Vitest reporter spools the
-   * lifecycle events; the in-test helper resolves the supervisor
-   * session for the running test and rewrites its supertest traffic
-   * through that session's proxy origin.
+   * lifecycle events and adds the per-test setup file to every
+   * project, so EVERY wired test resolves its own supervisor session
+   * before its body (plan 20261208_1215 P2); the in-test helper
+   * resolves (or reuses that cached resolve) and rewrites supertest
+   * traffic through the session's proxy origin.
    *
    * Args:
    *   session: the test being tagged.
@@ -216,8 +218,9 @@ export class VitestRunnerAdapter implements RunnerAdapter<VitestJsonReport | nul
       tagChannel: 'session-proxy',
       identityVars: VITEST_IDENTITY_ENV,
       mechanism:
-        'gateforge vitest reporter spools the test lifecycle and the in-test helper resolves the ' +
-        'supervisor session, rewriting supertest traffic through the per-test session proxy origin',
+        'gateforge vitest reporter spools the test lifecycle, adds the per-test setup file so every ' +
+        'wired test resolves its own supervisor session before its body, and the in-test helper ' +
+        'rewrites supertest traffic through the per-test session proxy origin',
     };
   }
 

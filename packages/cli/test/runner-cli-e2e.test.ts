@@ -607,6 +607,9 @@ export default defineConfig({
     include: ['tests/**/*.test.mjs'],
     testTimeout: 30000,
     retry: 0,
+    // green and red share one accounts store: red's bypassed write inside
+    // green's open session makes green's create ambiguous (no record).
+    fileParallelism: false,
   },
 });
 `;
@@ -819,6 +822,110 @@ describe('vitest+supertest through the real CLI', () => {
       expect(checked.stdout).not.toContain('"evidenceState":"receipt-verified"');
     });
   }, 300_000);
+
+  /**
+   * RED (plan 20261208_1215 P2): a wired test that never calls
+   * `gateforgeSupertest` has its session claimed by a sibling's
+   * leftover timer with no contest — the thief reads
+   * `status 200, hasToken true` and the run grades complete. GREEN:
+   * the pack reporter adds a per-test setup file to every project, so
+   * the victim resolves its own session before its body; exactly one
+   * of the two claims meets the owner's resolve and gets 409, the
+   * witness seals the session `credential-contested`, and the run is
+   * incomplete. Same file means the same slot and serial execution, so
+   * the leftover timer needs no file parallelism.
+   */
+  it('refuses a leftover-timer claim on a session its owner resolves, sealing credential-contested', async () => {
+    const claimSuite = `import { existsSync, writeFileSync } from 'node:fs';
+import { test } from 'vitest';
+import { runnerLogicalKey } from '../node_modules/@gate-forge/core/dist/test-identity.js';
+import { vitestWorkerSlot } from '../node_modules/@gate-forge/pack-playwright/dist/vitest/worker-slot.js';
+
+const victimKey = runnerLogicalKey('tests/claim.test.mjs', ['victim']);
+const claimPath = process.env.GATEFORGE_STATE_DIR + '/claim-result.json';
+
+// Deliberate real-timer interval (plan 20261208_1215 P2): the LEFTOVER
+// timer surviving into the next test's window IS the tested mechanism —
+// a cross-process claim fake timers cannot produce.
+test('thief', () => {
+  const body = JSON.stringify({ testId: victimKey, workerIndex: vitestWorkerSlot('tests/claim.test.mjs') });
+  const started = Date.now();
+  const timer = setInterval(() => {
+    if (Date.now() - started > 10_000) {
+      clearInterval(timer);
+      return;
+    }
+    fetch(process.env.GATEFORGE_WITNESS_URL.replace(/\\/$/, '') + '/sessions/resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-gateforge-run': process.env.GATEFORGE_RUN_TOKEN },
+      body,
+    })
+      .then(async (response) => {
+        if (response.status === 404 || response.status === 202) return;
+        const payload = await response.json().catch(() => ({}));
+        clearInterval(timer);
+        writeFileSync(claimPath, JSON.stringify({ status: response.status, hasToken: Boolean(payload.sessionToken) }));
+      })
+      .catch(() => {});
+  }, 20);
+});
+
+test('victim', async () => {
+  // Polling a REAL cross-process file the thief's leftover timer writes
+  // is the awaited condition here (no signal crosses processes), so
+  // this is one of the deliberate real-timer waits.
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline && !existsSync(claimPath)) {
+    await new Promise((resolveSleep) => setTimeout(resolveSleep, 20));
+  }
+  if (!existsSync(claimPath)) throw new Error('the thief never answered within 10s');
+});
+`;
+    const keyFile = provisionKeyRing();
+    await withTempRepo({}, async (repo) => {
+      installRepo(
+        repo,
+        'vitest',
+        gateforgeYml('vitest'),
+        {
+          'app.cjs': APP,
+          'vitest.config.mjs': VITEST_CONFIG,
+          'tests/claim.test.mjs': claimSuite,
+        },
+        testMapYmlMany('vitest', [
+          { file: 'tests/claim.test.mjs', titlePath: ['thief'] },
+          { file: 'tests/claim.test.mjs', titlePath: ['victim'] },
+        ]),
+      );
+      // The thief reads `runnerLogicalKey` straight from core's built
+      // dist: the package export map does not list it, and a hand-rolled
+      // key spelling would be exactly the drift this channel forbids.
+      linkVitestModules(repo);
+      linkIfAbsent(join(ROOT, 'node_modules', '@gate-forge', 'core'), join(repo.root, 'node_modules', '@gate-forge', 'core'));
+      repo.git(['add', '-A']);
+      repo.git(['commit', '--no-gpg-sign', '--quiet', '-m', 'vitest claim-contest fixture']);
+      repo.writeFiles({ 'src/accounts.js': '// fixture source: the accounts resource lives here.\n// change: audited.\n' });
+      const port = await freePort();
+      const appUrl = await startApp(port, repo.root);
+      const env = operatorEnv(repo, keyFile, appUrl);
+
+      const gated = await runCli(repo, ['test-gates', '--changed', '--format', 'json'], env);
+      const claimPath = repo.path('.gateforge/test-gates/claim-result.json');
+      const claim = existsSync(claimPath) ? readFileSync(claimPath, 'utf8') : '(claim-result.json absent)';
+      const sealedPath = repo.path('.gateforge/test-gates/execution-result.json');
+      const sealed = existsSync(sealedPath)
+        ? (JSON.parse(readFileSync(sealedPath, 'utf8')) as { complete?: boolean })
+        : null;
+      const why =
+        `${runnerFailures(repo)}claim-result: ${claim}\n` +
+        `test-gates stdout:\n${gated.stdout}\nstderr:\n${gated.stderr}`;
+      // The thief must never walk away with the victim's credential,
+      // and the contested session must block the run.
+      expect(gated.code, why).not.toBe(0);
+      expect(sealed?.complete, why).toBe(false);
+      expect(readFileSync(sealedPath, 'utf8'), why).toContain('credential-contested');
+    });
+  }, 300_000);
 });
 
 /**
@@ -871,6 +978,76 @@ def test_calls_app_directly():
     )
     with urllib.request.urlopen(request) as response:
         assert response.status == 201
+`;
+
+/**
+ * The CLAIM-CONTEST pytest module: a test whose daemon thread claims
+ * ANOTHER test's session while that other test never resolved it
+ * itself. This is the exact hole plan 20261208_1215 closes: the
+ * session still OPENS (the plugin's lifecycle hook spools every wired
+ * test's begin), so before the per-test autouse resolve any process
+ * holding the run token can work out its identity and take it.
+ */
+const PYTEST_CLAIM = `import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+
+
+def test_a_thief(request):
+    # Collection runs WITHOUT the plugin on PYTHONPATH (plain configured
+    # argv), so the import must wait for execute time, when the supervised
+    # child carries it.
+    import gateforge_pytest_plugin
+
+    victim = next(item for item in request.session.items if item.name == "test_b_victim")
+    _node_file, _title_path, key = gateforge_pytest_plugin._identity(victim)
+    claim_path = os.path.join(os.environ["GATEFORGE_STATE_DIR"], "claim-result.json")
+    body = json.dumps({"testId": key, "workerIndex": 0}).encode("utf-8")
+
+    def claim_victims_session():
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            call = urllib.request.Request(
+                os.environ["GATEFORGE_WITNESS_URL"].rstrip("/") + "/sessions/resolve",
+                data=body,
+                headers={
+                    "content-type": "application/json",
+                    "x-gateforge-run": os.environ["GATEFORGE_RUN_TOKEN"],
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(call, timeout=5) as response:
+                    if response.status == 202:
+                        # Registered but its before-snapshot still runs
+                        # (plan 20261208_0505 P3g): no claim happened, so
+                        # the thief keeps ticking like on a 404.
+                        time.sleep(0.02)
+                        continue
+                    payload = json.loads(response.read().decode("utf-8"))
+                answer = {"status": response.status, "hasToken": bool(payload.get("sessionToken"))}
+            except urllib.error.HTTPError as error:
+                if error.code == 404:
+                    time.sleep(0.02)
+                    continue
+                answer = {"status": error.code, "hasToken": False}
+            with open(claim_path, "w", encoding="utf-8") as handle:
+                json.dump(answer, handle)
+            return
+
+    thread = threading.Thread(target=claim_victims_session, daemon=True)
+    thread.start()
+
+
+def test_b_victim():
+    claim_path = os.path.join(os.environ["GATEFORGE_STATE_DIR"], "claim-result.json")
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not os.path.exists(claim_path):
+        time.sleep(0.02)
+    assert os.path.exists(claim_path), "the thief never answered within 10s"
 `;
 
 /**
@@ -969,6 +1146,59 @@ describe.skipIf(PYTHON === '')('pytest+httpx through the real CLI', () => {
       const checked = await runCli(repo, ['check', '--changed', '--require-e2e', '--format', 'json'], env);
       expect(checked.code).toBe(1);
       expect(checked.stdout).not.toContain('"evidenceState":"receipt-verified"');
+    });
+  }, 300_000);
+
+  /**
+   * RED (plan 20261208_1215 P1): a wired test that uses no gateforge
+   * fixture has its session claimed by a sibling's leftover thread with
+   * no contest — the thief reads `status 200, hasToken true` and the
+   * gate exits 0. GREEN: the victim resolves its own session at setup,
+   * so exactly one of the two claims meets the owner's resolve and gets
+   * 409, the witness seals the session `credential-contested`, and the
+   * run is incomplete.
+   */
+  it('refuses a leftover-thread claim on a session its owner resolves, sealing credential-contested', async () => {
+    const keyFile = provisionKeyRing();
+    await withTempRepo({}, async (repo) => {
+      installRepo(
+        repo,
+        'pytest',
+        gateforgeYml('pytest', pytestSuiteYml(PYTHON)),
+        {
+          'app.cjs': APP,
+          'tests/test_claim.py': PYTEST_CLAIM,
+        },
+        testMapYmlMany('pytest', [
+          { file: 'tests/test_claim.py', titlePath: ['test_a_thief'] },
+          { file: 'tests/test_claim.py', titlePath: ['test_b_victim'] },
+        ]),
+      );
+      repo.git(['add', '-A']);
+      repo.git(['commit', '--no-gpg-sign', '--quiet', '-m', 'pytest claim-contest fixture']);
+      repo.writeFiles({ 'src/accounts.js': '// fixture source: the accounts resource lives here.\n// change: audited.\n' });
+      const port = await freePort();
+      const appUrl = await startApp(port, repo.root);
+      const env = operatorEnv(repo, keyFile, appUrl);
+
+      const gated = await runCli(repo, ['test-gates', '--changed', '--format', 'json'], env);
+      const claimPath = repo.path('.gateforge/test-gates/claim-result.json');
+      const claim = existsSync(claimPath) ? readFileSync(claimPath, 'utf8') : '(claim-result.json absent)';
+      const sealed = existsSync(repo.path('.gateforge/test-gates/execution-result.json'))
+        ? (JSON.parse(readFileSync(repo.path('.gateforge/test-gates/execution-result.json'), 'utf8')) as {
+            complete?: boolean;
+          })
+        : null;
+      const why =
+        `${pytestRunnerFailures(repo)}claim-result: ${claim}\n` +
+        `test-gates stdout:\n${gated.stdout}\nstderr:\n${gated.stderr}`;
+      // The thief must never walk away with the victim's credential,
+      // and the contested session must block the run.
+      expect(gated.code, why).not.toBe(0);
+      expect(sealed?.complete, why).toBe(false);
+      expect(readFileSync(repo.path('.gateforge/test-gates/execution-result.json'), 'utf8'), why).toContain(
+        'credential-contested',
+      );
     });
   }, 300_000);
 });

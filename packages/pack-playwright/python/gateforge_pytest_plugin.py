@@ -437,9 +437,29 @@ def pytest_runtest_makereport(item, call):
     return report
 
 
+@pytest.fixture(autouse=True)
+def _gateforge_own_session(request):
+    """Resolve the RUNNING test's own session before its body runs.
+
+    Wired runs fail closed when no session answers (a contested session
+    409s here, which seals it `credential-contested`); unwired runs
+    stay inert. Through ``gateforge_session`` every wired test resolves
+    its own session at setup — one resolve per test (pytest caches a
+    function fixture's value), which ``gateforge_http`` and the test
+    body then reuse — so another process holding the run token can
+    never claim it unnoticed.
+    """
+    if _wired():
+        request.getfixturevalue("gateforge_session")
+
+
 @pytest.fixture
 def gateforge_session(request):
     """One test's supervisor-issued witness session.
+
+    Resolved for EVERY wired test: the autouse ``_gateforge_own_session``
+    fixture requests this fixture at setup, so a test that never names
+    it still resolves — and never leaves its session claimable.
 
     Returns:
         GateforgeSession: the resolved credential for the RUNNING test.

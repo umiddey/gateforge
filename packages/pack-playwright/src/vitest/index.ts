@@ -21,6 +21,15 @@
  * Without supervised wiring (`GATEFORGE_WITNESS_URL` /
  * `GATEFORGE_RUN_TOKEN` / `GATEFORGE_STATE_DIR` / `GATEFORGE_RUN_ID`)
  * a tagged call fails loudly — never silently unwitnessed.
+ *
+ * Under supervised runs EVERY wired test resolves its own session
+ * BEFORE its body: the pack reporter's `onInit` adds the own-session
+ * setup file (`./own-session.ts`) to each project, and it STARTS this
+ * module's `resolveCurrentSession` in a `beforeEach` (plan
+ * 20261208_1215 P2). A later `gateforgeSupertest` call in the same
+ * test joins the same in-flight resolve — one resolve per test; a
+ * second one would meet the once-only resolve gate and seal the
+ * session `credential-contested`.
  */
 import { isAbsolute, relative } from 'node:path';
 import { getCurrentTest } from 'vitest/suite';
@@ -225,9 +234,20 @@ function fileRelativize(path: string): string {
 }
 
 /**
+ * In-flight per-test resolves: a caller JOINS the running resolve
+ * instead of making a second one — a second resolve would meet the
+ * witness's once-only hand-out (409) and seal the session
+ * `credential-contested` against its own test. Keyed by test id, like
+ * the settled cache.
+ */
+const PENDING_RESOLVES = new Map<string, Promise<SessionCredential>>();
+
+/**
  * Resolves the supervisor-issued session credential for the RUNNING
- * test (polls briefly: the drain opens the session asynchronously after
- * the reporter's testBegin event lands).
+ * test, exactly once per test: a settled resolve is served from the
+ * cache, a running one is shared with every concurrent caller (the
+ * per-test setup module starts the resolve before the body; a later
+ * `gateforgeSupertest` call joins it — one resolve, one credential).
  *
  * Returns:
  *   Promise<SessionCredential>: the open session's credential.
@@ -236,7 +256,44 @@ function fileRelativize(path: string): string {
  *   Error: when the wiring is absent, the test is not a gateforge-tagged
  *   vitest test, or no open session answers — fail closed.
  */
-async function resolveCurrentSession(): Promise<SessionCredential> {
+export function resolveCurrentSession(): Promise<SessionCredential> {
+  const identity = currentIdentity();
+  if (identity !== null) {
+    const cached = RESOLVED_BY_TEST_ID.get(identity.testId);
+    if (cached !== undefined) return Promise.resolve(cached);
+    const pending = PENDING_RESOLVES.get(identity.testId);
+    if (pending !== undefined) return pending;
+  }
+  const attempt = resolveCurrentSessionUncached();
+  if (identity !== null) {
+    PENDING_RESOLVES.set(identity.testId, attempt);
+    // Handle BOTH branches so the bookkeeping chain never turns into an
+    // unhandled rejection of its own; a caller-less rejection of
+    // `attempt` itself stays unhandled on purpose (vitest fails the run
+    // on unhandled rejections — the resolve fails closed even for a
+    // test whose body never joins the promise).
+    void attempt.then(
+      () => PENDING_RESOLVES.delete(identity.testId),
+      () => PENDING_RESOLVES.delete(identity.testId),
+    );
+  }
+  return attempt;
+}
+
+/**
+ * The uncached resolve: wiring and identity checks, the test's own
+ * begin/end announcements, and the bounded poll for the open session.
+ * Polls briefly: the drain opens the session asynchronously after the
+ * reporter's testBegin event lands.
+ *
+ * Returns:
+ *   Promise<SessionCredential>: the open session's credential.
+ *
+ * Throws:
+ *   Error: when the wiring is absent, the test is not a gateforge-tagged
+ *   vitest test, or no open session answers — fail closed.
+ */
+async function resolveCurrentSessionUncached(): Promise<SessionCredential> {
   const witnessUrl = process.env[ENV_WITNESS_URL];
   const runToken = process.env[ENV_RUN_TOKEN];
   if (

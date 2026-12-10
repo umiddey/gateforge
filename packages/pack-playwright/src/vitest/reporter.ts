@@ -26,6 +26,7 @@
  */
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runnerLogicalKey } from '@gate-forge/core';
 import { canonicalOf } from '../json.js';
 import { failureDiagnosisOf, type SerializedFailure } from '../diagnosis.js';
@@ -146,6 +147,36 @@ function identityOf(testCase: VitestTestCase): TestIdentity {
   return { file, titlePath, testId: runnerLogicalKey(file, titlePath) };
 }
 
+/** The Vitest instance `onInit` receives (structural subset: the projects). */
+interface VitestLike {
+  readonly projects: ReadonlyArray<{
+    /** The project name, for the fail-closed error message. */
+    readonly name: string;
+    /** The resolved config the workers' serialized config rebuilds from. */
+    readonly config: { setupFiles: string[] };
+    /** The config copy tests receive (rebuilt from `config` on each read). */
+    readonly serializedConfig: { readonly setupFiles: readonly string[] };
+  }>;
+}
+
+/**
+ * The sibling per-test setup module's absolute path: next to THIS
+ * reporter module — built JS first, TS source fallback (the same two
+ * layouts `vitestReporterModulePath` in the adapter handles).
+ */
+function ownSessionSetupModulePath(): string {
+  const candidates = [
+    // When this module runs from dist (the published/compiled layout).
+    fileURLToPath(new URL('./own-session.js', import.meta.url)),
+    // When this module runs from src (vite-node loads the TS directly).
+    fileURLToPath(new URL('./own-session.ts', import.meta.url)),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return candidates[0] as string;
+}
+
 /**
  * The gateforge Vitest reporter. No options today; the constructor
  * signature is Vitest's custom-reporter contract (options object).
@@ -165,6 +196,36 @@ export default class GateforgeVitestReporter {
     this.spoolFile = wired ? join(stateDir as string, 'spool', runId as string, 'events.jsonl') : null;
     this.flagsFile = wired ? join(stateDir as string, 'vitest', runId as string, RUNNER_FLAGS_FILE) : null;
     this.endBarrier = process.env[VITEST_END_BARRIER_ENV] ?? null;
+  }
+
+  /**
+   * onInit: adds the per-test session setup module (`./own-session.ts`)
+   * to every project's `setupFiles`, so EVERY wired test resolves its
+   * own witness session before its body (plan 20261208_1215 P2) — not
+   * only tests calling `gateforgeSupertest`. Vitest's CLI exposes no
+   * setup-file flag and the adapter runs the consumer's own config, so
+   * the reporter (present on every supervised run) is the one channel
+   * that reaches every project. Vitest calls `onInit` before any file
+   * executes, and the workers' `serializedConfig` is rebuilt from the
+   * mutated `project.config` on every read. Unwired reporter: no-op.
+   */
+  onInit(vitest: VitestLike): void {
+    if (this.spoolFile === null) return;
+    const setupModule = ownSessionSetupModulePath();
+    for (const project of vitest.projects) {
+      if (!project.config.setupFiles.includes(setupModule)) project.config.setupFiles.push(setupModule);
+    }
+    const unpatched = vitest.projects.filter((project) => !project.serializedConfig.setupFiles.includes(setupModule));
+    if (unpatched.length > 0) {
+      // Fail closed: vitest fails the run on a reporter error, and a run
+      // whose projects silently kept no per-test resolve would reopen
+      // the claimable-session hole this channel exists to close.
+      throw new Error(
+        `gateforge: could not add the per-test session setup file to project(s) ${unpatched
+          .map((project) => JSON.stringify(project.name))
+          .join(', ')} — every wired vitest test must resolve its own witness session`,
+      );
+    }
   }
 
   /** Spools one lifecycle event (never crashes the run on failure). */
