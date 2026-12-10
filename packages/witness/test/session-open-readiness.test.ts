@@ -34,7 +34,8 @@
  * timers cannot produce (rule exception, named per the test-timer
  * rule).
  */
-import { createServer, request as httpRequest, type Server } from 'node:http';
+import { Agent, createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http';
+import { once } from 'node:events';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -42,7 +43,12 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { startWitness, type WitnessHandle } from '../src/witness/server.js';
 import { observePageBrowser } from '../src/witness/page-observer.js';
 import type { ObservedPageVisit, PageVisitVerdict } from '../src/witness/page-observation.js';
-import { ENV_FINGERPRINT_HEADER, RUN_HEADER, VERIFIER_HEADER } from '../src/constants.js';
+import {
+  ENV_FINGERPRINT_HEADER,
+  RUN_HEADER,
+  SESSION_PROXY_TOKEN_HEADER,
+  VERIFIER_HEADER,
+} from '../src/constants.js';
 
 /** A started loopback fingerprint target and its closer. */
 interface FingerprintTarget {
@@ -598,4 +604,121 @@ describe('page observer settle loop ends at once when the observed page closes',
       await held.stop();
     }
   }, 30_000);
+});
+
+/**
+ * Session proxy teardown (plan 20261210_1230): a test that ends while one
+ * of its requests is still in flight through its session proxy must not
+ * hold the release/seal answer — the same worker's next session open
+ * sits behind it, and the fixture gives that open 5 s. The ended proxy
+ * drops its live connections; the exchange it already forwarded still
+ * completes upstream and is recorded as before. Real timers: the subject
+ * is Node's keep-alive socket on a closing server, a wall-clock property
+ * (rule exception, named per the test-timer rule).
+ */
+
+const LATE_ANSWER_MS = 300;
+
+/** Loopback app: `/api/early` answers at once, `/api/late` after LATE_ANSWER_MS and signals its arrival. */
+async function startLateApp(): Promise<{ url: string; lateArrived: Promise<void>; stop: () => Promise<void> }> {
+  let signalLate = (): void => {};
+  const lateArrived = new Promise<void>((resolveArrived) => {
+    signalLate = resolveArrived;
+  });
+  const server: Server = createServer((req, res) => {
+    if (req.url === '/api/late') {
+      signalLate();
+      setTimeout(() => res.end('late'), LATE_ANSWER_MS);
+      return;
+    }
+    res.end('early');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (address === null || typeof address === 'string') throw new Error('late app failed to bind');
+  return {
+    url: `http://127.0.0.1:${String(address.port)}`,
+    lateArrived,
+    stop: async () => {
+      server.closeAllConnections();
+      server.close();
+      await once(server, 'close');
+    },
+  };
+}
+
+/** One exchange through the session proxy on a keep-alive socket, as a browser keeps it; settles with the body or the socket error code. */
+function viaProxy(proxyUrl: string, sessionToken: string, path: string, agent: Agent): Promise<string> {
+  return new Promise<string>((settle) => {
+    const req = httpRequest(new URL(path, proxyUrl), { agent, headers: { [SESSION_PROXY_TOKEN_HEADER]: sessionToken } });
+    req.on('error', (error: NodeJS.ErrnoException) => settle(`error ${String(error.code)}`));
+    req.on('response', (res: IncomingMessage) => {
+      let body = '';
+      res.on('data', (chunk: Buffer) => {
+        body += chunk.toString();
+      });
+      res.on('end', () => settle(body));
+      res.on('error', (error: NodeJS.ErrnoException) => settle(`error ${String(error.code)}`));
+    });
+    req.end();
+  });
+}
+
+describe('a session proxy drops its open connections when the session ends', () => {
+  for (const ending of ['release', 'seal'] as const) {
+    it(`${ending === 'release' ? 'releases' : 'seals'} a session at once while a request through its proxy is still in flight; the late exchange is still recorded`, async () => {
+      const app = await startLateApp();
+      const witness = await startWitness({ runId: RUN_ID, token: RUN_BEARER, verifierKey: VERIFIER_KEY, proxyTarget: app.url });
+      WITNESSES.push(witness);
+      const agent = new Agent({ keepAlive: true });
+      try {
+        const opened = await openSession(witness, { testId: 't-a', workerIndex: 0 });
+        expect(opened.status).toBe(200);
+        const { sessionId } = sessionOf(await opened.json());
+        const resolved = await resolveSession(witness, 't-a');
+        expect(resolved.status).toBe(200);
+        const credential: unknown = await resolved.json();
+        const proxyUrl = proxyUrlOf(credential);
+        const { sessionToken } = sessionOf(credential);
+        expect(await viaProxy(proxyUrl, sessionToken, '/api/early', agent)).toBe('early');
+        const late = viaProxy(proxyUrl, sessionToken, '/api/late', agent);
+        await app.lateArrived;
+        const endedAt = performance.now();
+        const ended = await fetch(`${witness.url}/sessions/${ending === 'release' ? 'release' : 'close'}`, {
+          method: 'POST',
+          headers: supervisorHeaders(),
+          body: JSON.stringify(ending === 'release' ? { sessionId } : { sessionId, outcome: 'failed' }),
+        });
+        expect(ended.status).toBe(200);
+        // Before the fix the answer waited on the client's keep-alive socket (~6 s).
+        expect(performance.now() - endedAt).toBeLessThan(1_000);
+        // The finished test's client loses its socket; a new connection is refused.
+        expect(await late).toMatch(/^error /);
+        expect(await viaProxy(proxyUrl, sessionToken, '/api/early', new Agent())).toMatch(/^error /);
+        // The same worker's next test opens at once.
+        const next = await openSession(witness, { testId: 't-b', workerIndex: 0 });
+        expect(next.status).toBe(200);
+        // A released session that then closes passed issues its exchanges
+        // record: the forwarded late exchange still completed upstream and
+        // is in it, as before (a failed seal issues no evidence record).
+        if (ending === 'release') {
+          await wait(LATE_ANSWER_MS + 200);
+          const closed = await fetch(`${witness.url}/sessions/close`, {
+            method: 'POST',
+            headers: supervisorHeaders(),
+            body: JSON.stringify({ sessionId, outcome: 'passed' }),
+          });
+          expect(closed.status).toBe(200);
+          const records = await fetch(`${witness.url}/records`, { headers: supervisorHeaders() });
+          const recorded = JSON.stringify(await records.json());
+          expect(recorded).toContain('/api/early');
+          expect(recorded).toContain('/api/late');
+        }
+      } finally {
+        agent.destroy();
+        await app.stop();
+      }
+    }, 30_000);
+  }
 });
