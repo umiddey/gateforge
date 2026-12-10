@@ -607,6 +607,9 @@ export default defineConfig({
     include: ['tests/**/*.test.mjs'],
     testTimeout: 30000,
     retry: 0,
+    // green and red share one accounts store: red's bypassed write inside
+    // green's open session makes green's create ambiguous (no record).
+    fileParallelism: false,
   },
 });
 `;
