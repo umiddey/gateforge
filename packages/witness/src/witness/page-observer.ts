@@ -249,6 +249,9 @@ export async function observePageBrowser(options: PageObserverOptions): Promise<
         const deadline = Date.now() + ENGINE_PAGE_VISIT_API_SETTLE_TIMEOUT_MS;
         while (window.outstanding.size - cdpSettledCount(window) > 0) {
           if (closed || state.generation !== generation) return;
+          // A closed page can never finish outstanding requests; exit with
+          // the same unsettled outcome as the deadline.
+          if (state.page.isClosed()) break;
           const remaining = deadline - Date.now();
           if (remaining <= 0) break;
           const notified = new Promise<void>((resolve) => { window.settleNotify = resolve; });
@@ -481,6 +484,9 @@ export async function observePageBrowser(options: PageObserverOptions): Promise<
       window.exceptions.push(error.message);
       window.dirty = true;
       settle(state);
+    });
+    page.on('close', () => {
+      state.window.settleNotify?.();
     });
     page.on('websocket', (websocket) => {
       const websocketUrl = tryParseUrl(websocket.url());
