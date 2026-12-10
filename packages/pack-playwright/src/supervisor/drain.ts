@@ -256,9 +256,13 @@ export function startSupervisorSpoolDrain(options: {
   let settling: Promise<void> = Promise.resolve();
   // Per-worker lifecycle chains so parallel workers never block each
   // other's openSession behind another worker's HTTP round-trip (past
-  // fixture.ts's 5s resolveSessionBounded). A worker's first event
-  // starts from `settling` so pre-run declaration registrations still
-  // precede any session open.
+  // fixture.ts's 5s resolveSessionBounded). A worker's FIRST event
+  // starts from `Promise.resolve()`, not from `settling`: the drain
+  // loop awaits `settling` before its first poll and `stop()` drains
+  // `settling` after the loop, so the pre-run declaration
+  // registrations still precede every session open — while a new
+  // worker starts immediately without waiting behind OTHER workers'
+  // persistence intents, which stay on `settling` in file order.
   const workerChains = new Map<number, Promise<void>>();
 
   // Outcome-end chains (observe finalize → seal) that run OFF the
@@ -654,7 +658,7 @@ export function startSupervisorSpoolDrain(options: {
     offset = nextOffset;
     for (const event of events) {
       const workerKey = event.workerIndex;
-      const previous = workerChains.get(workerKey) ?? settling;
+      const previous = workerChains.get(workerKey) ?? Promise.resolve();
       const next = previous
         .then(() => handleEvent(event))
         .catch((error: unknown) => {
