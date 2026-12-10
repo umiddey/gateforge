@@ -1029,13 +1029,20 @@ function parseCollectionRows(
 /** Bounded bind attempts for one proxy port (a later address can hit EADDRINUSE). */
 const PROXY_BIND_ATTEMPTS = 5;
 
-/** Closes every listener of one proxy (a sealed channel is gone). */
+/**
+ * Closes every listener of one proxy (a sealed channel is gone) and drops
+ * its live client connections too, in flight or idle: the release/seal
+ * answer never waits on a client's keep-alive socket. An exchange already
+ * forwarded still completes upstream and is recorded as before; only the
+ * finished test's client sees its socket reset.
+ */
 async function closeProxyListeners(servers: Server[]): Promise<void> {
   await Promise.all(
     servers.map(
       (server) =>
         new Promise<void>((resolveClose) => {
           server.close(() => resolveClose());
+          server.closeAllConnections();
         }),
     ),
   );
