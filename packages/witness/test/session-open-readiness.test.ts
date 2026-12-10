@@ -666,8 +666,13 @@ function viaProxy(proxyUrl: string, sessionToken: string, path: string, agent: A
 }
 
 describe('a session proxy drops its open connections when the session ends', () => {
+  const titles = {
+    release:
+      'releases a session at once while a request through its proxy is still in flight; the late exchange is still recorded',
+    seal: 'seals an open session at once while a request through its proxy is still in flight',
+  } as const;
   for (const ending of ['release', 'seal'] as const) {
-    it(`${ending === 'release' ? 'releases' : 'seals'} a session at once while a request through its proxy is still in flight; the late exchange is still recorded`, async () => {
+    it(titles[ending], async () => {
       const app = await startLateApp();
       const witness = await startWitness({ runId: RUN_ID, token: RUN_BEARER, verifierKey: VERIFIER_KEY, proxyTarget: app.url });
       WITNESSES.push(witness);

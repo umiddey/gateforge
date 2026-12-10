@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.27.2
+
+- **Fixed: a test that ends while one of its requests is still in flight
+  through its session proxy (for example a `keepalive` fetch that
+  outlives the page) no longer delays the same worker's next witness
+  session by about 6 s, so that next test no longer fails with "No
+  supervisor-issued witness session".** The session proxy now drops its
+  open connections when the session ends; the finished test's client
+  sees a reset, and the forwarded exchange is still recorded as before.
+
 ## 0.27.1
 
 - **Fixed: under `--workers`, a test that starts on a fresh worker (for
