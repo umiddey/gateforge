@@ -153,6 +153,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync } from 'node:zlib';
 import {
   ATTESTATION_VERSION,
   attestationMac,
@@ -283,6 +284,7 @@ import {
   judgeEngineExchange,
   planResponseShape,
   shapeRank,
+  type ResponsePlan,
   type ResponseShape,
   type ResponseShapeIndex,
 } from './response-shape.js';
@@ -1026,6 +1028,150 @@ function parseCollectionRows(
   return { ...declared, ids, error: null };
 }
 
+/**
+ * What the witness made of one response body's content-coding (RFC 9110 §8.4.1):
+ * the bytes as sent (`wire`), the bytes the coding produced (`decoded`), a body
+ * over a bound (`too-large`, on the wire bytes or the decoded output), or a coding
+ * the witness does not decode (`undecodable`).
+ */
+type ContentDecode =
+  | { kind: 'wire' }
+  | { kind: 'decoded'; body: Buffer }
+  | { kind: 'too-large'; where: 'wire' | 'decoded' }
+  | { kind: 'undecodable'; coding: string };
+
+/**
+ * Decodes one response body once, before any JSON read of it. A body over `cap`
+ * on the wire is never decoded, so a truncated compressed stream names no row, and
+ * a coding outside gzip, x-gzip, deflate and br fails closed (no reader parses its bytes).
+ *
+ * Args:
+ *   header: the content-encoding header as sent, or undefined.
+ *   wire: the active buffer's bytes (a bounded copy of the body).
+ *   wireBytes: the TOTAL wire byte count, which can exceed wire.length.
+ *   cap: the active buffer's bound on wire bytes.
+ *   outputCap: the bound on decoded bytes.
+ *
+ * Returns:
+ *   ContentDecode for this body.
+ */
+function decodeContentCoding(
+  header: string | undefined,
+  wire: Buffer,
+  wireBytes: number,
+  cap: number,
+  outputCap: number,
+): ContentDecode {
+  if (header === undefined) return { kind: 'wire' };
+  const codings = header
+    .split(',')
+    .map((coding) => coding.trim().toLowerCase())
+    .filter((coding) => coding !== '' && coding !== 'identity');
+  if (codings.length === 0 || wireBytes === 0) return { kind: 'wire' };
+  const coding = codings.join(',');
+  if (!['gzip', 'x-gzip', 'deflate', 'br'].includes(coding)) {
+    return { kind: 'undecodable', coding: header.slice(0, 64) };
+  }
+  if (wireBytes > cap) return { kind: 'too-large', where: 'wire' };
+  const options = { maxOutputLength: outputCap };
+  try {
+    if (coding === 'br') return { kind: 'decoded', body: brotliDecompressSync(wire, options) };
+    if (coding === 'deflate') return { kind: 'decoded', body: inflateEither(wire, options) };
+    return { kind: 'decoded', body: gunzipSync(wire, options) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') return { kind: 'too-large', where: 'decoded' };
+    return { kind: 'undecodable', coding: header.slice(0, 64) };
+  }
+}
+
+/**
+ * Inflates a `deflate`-coded body: zlib framing first. A framing error (never the
+ * output bound, which is rethrown) retries as raw deflate, since servers send both
+ * under the one name.
+ */
+function inflateEither(wire: Buffer, options: { maxOutputLength: number }): Buffer {
+  try {
+    return inflateSync(wire, options);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') throw error;
+    return inflateRawSync(wire, options);
+  }
+}
+
+/**
+ * The declared-row reading of one collection response, from its decode result. A
+ * refused or undecodable body becomes an inline refusal naming why no complete row
+ * can be read from it; the decoded or wire bytes are parsed by parseCollectionRows.
+ */
+function collectionRowsForDecode(
+  decode: ContentDecode,
+  wire: Buffer,
+  contentType: string | null,
+  totalBytes: number,
+  collection: ObserveCollection,
+): ObservedCollectionRows {
+  const declared = { rowsKey: collection.rowsKey ?? null, idKey: collection.idKey };
+  switch (decode.kind) {
+    case 'wire':
+      return parseCollectionRows(wire, contentType, totalBytes > COLLECTION_BODY_MAX_BYTES, totalBytes, collection);
+    case 'decoded':
+      return parseCollectionRows(decode.body, contentType, false, decode.body.length, collection);
+    case 'too-large':
+      return {
+        ...declared,
+        ids: [],
+        error:
+          decode.where === 'wire'
+            ? `the compressed collection response is ${String(totalBytes)} bytes, above the ${String(COLLECTION_BODY_MAX_BYTES)}-byte witness collection-read bound — it is not decoded, and a truncated body names no complete rows`
+            : `the collection response decodes to more than the ${String(COLLECTION_BODY_MAX_BYTES)}-byte witness collection-read bound (its compressed size is ${String(totalBytes)} bytes) — a truncated body names no complete rows`,
+      };
+    case 'undecodable':
+      return {
+        ...declared,
+        ids: [],
+        error: `the collection response is sent with content-coding '${decode.coding}', which the witness does not decode (gzip, deflate, br) — no row can be read from it`,
+      };
+  }
+}
+
+/**
+ * The shape judge's input for one decode result. A refused or undecodable body
+ * reaches the judge empty, so no coded byte is ever parsed as JSON.
+ */
+function judgeDecodedShape(plan: ResponsePlan, decode: ContentDecode, wire: Buffer, totalBytes: number): ResponseShape {
+  switch (decode.kind) {
+    case 'wire':
+      return judgeResponseShape(plan, wire, totalBytes);
+    case 'decoded':
+      return judgeResponseShape(plan, decode.body, decode.body.length);
+    case 'too-large':
+      return judgeResponseShape(plan, Buffer.alloc(0), RESPONSE_BODY_CAP_BYTES + 1);
+    case 'undecodable':
+      return judgeResponseShape(plan, Buffer.alloc(0), totalBytes);
+  }
+}
+
+/**
+ * The response attribution of one exchange from its decode result. A refused or
+ * undecodable body names nothing and is not readable.
+ */
+function attributionOf(
+  decode: ContentDecode,
+  wireSnapshot: Buffer,
+  contentType: string | null,
+  totalBytes: number,
+): { named: string[]; readable: boolean } {
+  switch (decode.kind) {
+    case 'wire':
+      return responseAttribution(wireSnapshot, contentType, totalBytes > OBSERVED_BODY_SNAPSHOT_BYTES);
+    case 'decoded':
+      return responseAttribution(decode.body, contentType, decode.body.length > OBSERVED_BODY_SNAPSHOT_BYTES);
+    case 'too-large':
+    case 'undecodable':
+      return { named: [], readable: false };
+  }
+}
+
 /** Bounded bind attempts for one proxy port (a later address can hit EADDRINUSE). */
 const PROXY_BIND_ATTEMPTS = 5;
 
@@ -1310,7 +1456,7 @@ async function startObservedProxy(
             collectionSnapshot.push(Buffer.from(taken));
             collectionBytes += taken.length;
           }
-          if (shapePlan !== null && shapePlan.kind === 'validate' && shapeBytes < RESPONSE_BODY_CAP_BYTES) {
+          if (shapePlan !== null && shapePlan.kind === 'validate' && collectionShape === null && shapeBytes < RESPONSE_BODY_CAP_BYTES) {
             const room = RESPONSE_BODY_CAP_BYTES - shapeBytes;
             const taken = chunk.length > room ? chunk.subarray(0, room) : chunk;
             shapeBody.push(Buffer.from(taken));
@@ -1331,6 +1477,34 @@ async function startObservedProxy(
           }
           const bodySnapshot = Buffer.concat(snapshot);
           const responseContentType = contentTypeOf(upstream.headers['content-type']);
+          // One content-coding read per exchange, on the active buffer: the
+          // collection read's, else the validate plan's, else the attribution
+          // snapshot. Only a JSON body (or a validate plan's body, which is
+          // JSON) is decoded; any other body stays as sent.
+          const validatePlan = shapePlan !== null && shapePlan.kind === 'validate';
+          const attributionOnly = collectionShape === null && !validatePlan;
+          const activeBody =
+            collectionShape !== null
+              ? Buffer.concat(collectionSnapshot)
+              : validatePlan
+                ? Buffer.concat(shapeBody)
+                : bodySnapshot;
+          const activeCap =
+            collectionShape !== null
+              ? COLLECTION_BODY_MAX_BYTES
+              : validatePlan
+                ? RESPONSE_BODY_CAP_BYTES
+                : OBSERVED_BODY_SNAPSHOT_BYTES;
+          const decode: ContentDecode =
+            responseContentType === 'application/json' || validatePlan
+              ? decodeContentCoding(
+                  upstream.headers['content-encoding'],
+                  activeBody,
+                  totalBytes,
+                  activeCap,
+                  attributionOnly ? OBSERVED_BODY_SNAPSHOT_BYTES + 1 : activeCap,
+                )
+              : { kind: 'wire' };
           state.observed.push({
             method,
             path: observedPath,
@@ -1350,10 +1524,10 @@ async function startObservedProxy(
             ...(testCodeInitiated ? { initiator: 'test-code' as const } : {}),
             ...(collectionShape !== null
               ? {
-                  collectionRows: parseCollectionRows(
-                    Buffer.concat(collectionSnapshot),
+                  collectionRows: collectionRowsForDecode(
+                    decode,
+                    activeBody,
                     responseContentType,
-                    totalBytes > COLLECTION_BODY_MAX_BYTES,
                     totalBytes,
                     collectionShape,
                   ),
@@ -1363,7 +1537,7 @@ async function startObservedProxy(
                 : {}),
             ...(shapePlan === null
               ? {}
-              : { shape: judgeResponseShape(shapePlan, Buffer.concat(shapeBody), totalBytes) }),
+              : { shape: judgeDecodedShape(shapePlan, decode, activeBody, totalBytes) }),
           });
           // Response attribution (Observe channel): what the response
           // NAMED, kept even after the exchange is consumed, so a
@@ -1374,11 +1548,7 @@ async function startObservedProxy(
             method,
             path: observedPath,
             status,
-            ...responseAttribution(
-              bodySnapshot,
-              responseContentType,
-              totalBytes > OBSERVED_BODY_SNAPSHOT_BYTES,
-            ),
+            ...attributionOf(decode, bodySnapshot, responseContentType, totalBytes),
           });
           settleFlight();
         });
@@ -6388,9 +6558,13 @@ async function finalizeObserveClaim(
       }
       if (resolved.size > 1) return note(`${resolved.size} distinct entity ids among repeated read exchanges — ambiguous`);
     } else {
+      for (const [index, match] of matches.entries()) {
+        const error = match.exchange.collectionRows?.error;
+        if (typeof error === 'string') return note(`collection read exchange ${index + 1} of ${matches.length}: ${error}`);
+      }
       for (const match of matches) {
         const rows = match.exchange.collectionRows;
-        if (match.exchange.collectionConflict !== undefined || rows === undefined || rows.error !== null ||
+        if (match.exchange.collectionConflict !== undefined || rows === undefined ||
             rows.rowsKey !== (binding.collection.rowsKey ?? null) || rows.idKey !== binding.collection.idKey) {
           return note(`${matches.length} repeated collection read exchanges could not all resolve to the same entity — ambiguous`);
         }
