@@ -240,6 +240,18 @@ const SEED = {
 ${RESOURCES.map((resource) => `  ${resource}: [{ id: '${resource.slice(0, 3)}-1', status: 'open' }, { id: '${resource.slice(0, 3)}-2', status: 'open' }],`).join('\n')}
 };
 const PAGE = ['<html><body>', ...Object.keys(SEED).map((name) => '<button data-load="' + name + '">Load ' + name + '</button>'), '<div id="result"></div>', '<script>', 'document.querySelectorAll("button[data-load]").forEach((button) => {', '  button.onclick = async () => {', '    const response = await fetch("/api/" + button.dataset.load);', '    document.getElementById("result").textContent = button.dataset.load + ":" + response.status;', '  };', '});', '</script>', '</body></html>'].join('');
+const zlib = require('node:zlib');
+const ENCODINGS = {
+  accounts: process.env.APP_ENCODING_ACCOUNTS,
+  orders: process.env.APP_ENCODING_ORDERS,
+  invoices: process.env.APP_ENCODING_INVOICES,
+};
+const ENCODERS = {
+  gzip: zlib.gzipSync,
+  deflate: zlib.deflateSync,
+  br: zlib.brotliCompressSync,
+  'raw-deflate': zlib.deflateRawSync,
+};
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (req.method === 'GET' && url.pathname === '/') {
@@ -249,8 +261,17 @@ const server = http.createServer((req, res) => {
   }
   const match = /^\\/api\\/(accounts|orders|invoices)$/.exec(url.pathname);
   if (req.method === 'GET' && match !== null) {
+    const body = Buffer.from(JSON.stringify({ [match[1]]: SEED[match[1]] }));
+    const coding = ENCODINGS[match[1]];
+    const acceptsCoding = (req.headers['accept-encoding'] ?? '') !== '';
+    if (coding !== undefined && acceptsCoding) {
+      const encode = ENCODERS[coding];
+      res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': coding === 'raw-deflate' ? 'deflate' : coding });
+      res.end(encode === undefined ? body : encode(body));
+      return;
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ [match[1]]: SEED[match[1]] }));
+    res.end(body);
     return;
   }
   const single = /^\\/api\\/(accounts|orders|invoices)\\/([^/]+)$/.exec(url.pathname);
@@ -295,15 +316,17 @@ function playwrightConfig(workers: number): string {
 }
 
 /** One stress test body: three UI-driven collection reads. */
-function stressSpec(titles: readonly string[]): string {
+function stressSpec(titles: readonly string[], reads = 1): string {
   const body = titles
     .map(
       (title) => `test('${title}', async ({ page }) => {
   const base = process.env.GATEFORGE_APP_BASE_URL;
   await page.goto(base + '/');
   for (const resource of ['accounts', 'orders', 'invoices']) {
-    await page.getByRole('button', { name: 'Load ' + resource }).click();
-    await expect(page.getByText(resource + ':200')).toBeVisible();
+    for (let read = 0; read < ${reads}; read += 1) {
+      await page.getByRole('button', { name: 'Load ' + resource }).click();
+      await expect(page.getByText(resource + ':200')).toBeVisible();
+    }
   }
 });`,
     )
@@ -376,12 +399,13 @@ function symlinkWorkspaceModules(repo: TempRepo): void {
  * condition here (the child offers no readiness signal beyond answering
  * its own route), so this is one of the deliberate real-timer waits.
  */
-async function startStressApp(): Promise<{ url: string; stop: () => void }> {
+async function startStressApp(encodings: Partial<Record<(typeof RESOURCES)[number], string>> = {}): Promise<{ url: string; stop: () => void }> {
   const port = await freePort();
   const root = tempDir('gateforge-supervisor-stress-app-');
   writeFileSync(join(root, 'app.cjs'), APP);
+  const encodingEnv = Object.fromEntries(Object.entries(encodings).map(([resource, coding]) => [`APP_ENCODING_${resource.toUpperCase()}`, coding]));
   const child = spawn(process.execPath, [join(root, 'app.cjs')], {
-    env: { ...process.env, APP_PORT: String(port) },
+    env: { ...process.env, APP_PORT: String(port), ...encodingEnv },
     stdio: ['ignore', 'ignore', 'ignore'],
   });
   CHILDREN.push(child);
@@ -454,6 +478,10 @@ async function runStressCase(options: {
   delays: Record<(typeof RESOURCES)[number], number>;
   /** Optional per-resource finalize read delay (plan …P3f): each adapter's `read()` waits for it. */
   readDelays?: Partial<Record<(typeof RESOURCES)[number], number>>;
+  /** Per-resource content-coding the stress app serves on collection reads (test-only). */
+  encodings?: Partial<Record<(typeof RESOURCES)[number], string>>;
+  /** Collection reads per resource in each test; default 1. */
+  reads?: number;
   workers: number;
 }): Promise<{
   code: number | null;
@@ -464,12 +492,12 @@ async function runStressCase(options: {
   supervisorTimingJson: string | null;
   failuresJson: string | null;
 }> {
-  const app = await startStressApp();
+  const app = await startStressApp(options.encodings);
   const proxy = await startAttestationProxy(app.url, FINGERPRINT);
   const { keyFile, env: keyEnv } = operatorEnvironment();
   try {
     return await withTempRepo({}, async (repo) => {
-      const specText = stressSpec(options.titles);
+      const specText = stressSpec(options.titles, options.reads);
       const testMap = options.mappedTitles === null ? null : testMapYml(options.mappedTitles);
       installStressFixture(repo, specText, testMap, options.workers);
       repo.git(['add', '-A']);
@@ -627,6 +655,73 @@ describe('supervisor stress e2e through the real CLI (plan 20261021_0030_gf_infr
     expect(run.stderr, evidence).not.toContain('No supervisor-issued witness session for');
     // All three observe obligations resolved: the two slow reads of the
     // first test AND the follower's slow-snapshot claim.
+    const satisfied = (run.report.verdicts ?? [])
+      .filter((verdict) => verdict.verdict === 'satisfied')
+      .map((verdict) => verdict.obligationId)
+      .toSorted();
+    expect(satisfied, evidence).toEqual([...READ_CLAIMS].toSorted());
+  });
+
+  it('proves collection reads served gzip, deflate and br, each read twice, as identity reads prove', { timeout: 240_000 }, async () => {
+    const titles = ['collection reads are served compressed'];
+    const run = await runStressCase({
+      titles,
+      mappedTitles: titles.map((title) => ({ title, claims: READ_CLAIMS })),
+      delays: { accounts: 0, orders: 0, invoices: 0 },
+      encodings: { accounts: 'gzip', orders: 'deflate', invoices: 'br' },
+      reads: 2,
+      workers: 1,
+    });
+    const evidence = `stdout:\n${run.stdout}\nstderr:\n${run.stderr}`;
+    expect(run.code, evidence).toBe(0);
+    expect(run.report.summary?.blocking, evidence).toBe(0);
+    expect(run.stderr, evidence).toContain('gateforge: run finished — 1 passed, 0 failed (0 infra, 0 test)');
+    const satisfied = (run.report.verdicts ?? [])
+      .filter((verdict) => verdict.verdict === 'satisfied')
+      .map((verdict) => verdict.obligationId)
+      .toSorted();
+    expect(satisfied, evidence).toEqual([...READ_CLAIMS].toSorted());
+  });
+
+  it('names the undecodable content-coding of a repeated collection read instead of calling it ambiguous', { timeout: 240_000 }, async () => {
+    const titles = ['collection reads are served with an unknown coding'];
+    const run = await runStressCase({
+      titles,
+      mappedTitles: titles.map((title) => ({ title, claims: READ_CLAIMS })),
+      delays: { accounts: 0, orders: 0, invoices: 0 },
+      encodings: { accounts: 'x-unknown' },
+      reads: 2,
+      workers: 1,
+    });
+    const evidence = `stdout:\n${run.stdout}\nstderr:\n${run.stderr}`;
+    expect(run.stderr, evidence).toContain('gateforge: run finished — 1 passed, 0 failed (0 infra, 0 test)');
+    const verdicts = run.report.verdicts ?? [];
+    const satisfied = verdicts
+      .filter((verdict) => verdict.verdict === 'satisfied')
+      .map((verdict) => verdict.obligationId)
+      .toSorted();
+    expect(satisfied, evidence).toEqual(READ_CLAIMS.filter((claim) => claim !== 'tenant.accounts:persistence:read').toSorted());
+    const accounts = verdicts.find((verdict) => verdict.obligationId === 'tenant.accounts:persistence:read');
+    expect(accounts, evidence).toBeDefined();
+    expect(accounts?.verdict, evidence).not.toBe('satisfied');
+    expect(run.stderr, evidence).toContain("observe 'tenant.accounts:persistence:read': collection read exchange 1 of 2: the collection response is sent with content-coding 'x-unknown'");
+    expect(accounts?.reason ?? '', evidence).not.toContain('ambiguous');
+  });
+
+  it('proves a deflate body sent without zlib framing, as some servers send it', { timeout: 240_000 }, async () => {
+    const titles = ['collection reads are served as raw deflate'];
+    const run = await runStressCase({
+      titles,
+      mappedTitles: titles.map((title) => ({ title, claims: READ_CLAIMS })),
+      delays: { accounts: 0, orders: 0, invoices: 0 },
+      encodings: { orders: 'raw-deflate' },
+      reads: 2,
+      workers: 1,
+    });
+    const evidence = `stdout:\n${run.stdout}\nstderr:\n${run.stderr}`;
+    expect(run.code, evidence).toBe(0);
+    expect(run.report.summary?.blocking, evidence).toBe(0);
+    expect(run.stderr, evidence).toContain('gateforge: run finished — 1 passed, 0 failed (0 infra, 0 test)');
     const satisfied = (run.report.verdicts ?? [])
       .filter((verdict) => verdict.verdict === 'satisfied')
       .map((verdict) => verdict.obligationId)

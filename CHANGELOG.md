@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.27.3
+
+- **Fixed: a declared collection read whose response the app's server
+  compresses (`gzip`, `deflate` or `br`) now proves like the same read
+  sent uncompressed. The witness decodes the body before it reads the
+  rows, and its size bounds apply to the decoded body. A content-coding
+  the witness does not decode is named in the note, instead of the read
+  failing as "not parseable JSON".**
+- **Fixed: when repeated collection reads in one session include a row
+  error, the note names that error for its exchange, instead of calling
+  the reads "ambiguous".**
+
 ## 0.27.2
 
 - **Fixed: a test that ends while one of its requests is still in flight
