@@ -1462,7 +1462,32 @@ def _unresolved_entry(relpath: str, rec: ClassRecord) -> dict:
     }
 
 
-def _module_to_relpath(indexes: dict[str, "FileIndex"], module: str) -> str | None:
+def _build_module_index(indexes: dict[str, "FileIndex"]) -> dict[str, str | None]:
+    """Suffix-to-relpath index with the exact one-match rule of ``_module_to_relpath``.
+    Suffixes are cut from the dotted name (``dotted.split(".")``), never
+    from the ``/``-parts, so a ``.`` inside a path segment yields exactly
+    the modules ``_module_to_relpath``'s matcher would match. A suffix
+    seen twice maps to ``None`` (ambiguous provenance is never guessed).
+    """
+    index: dict[str, str | None] = {}
+    for relpath in indexes:
+        parts = relpath.replace("\\", "/").split("/")
+        if parts and parts[-1].endswith(".py"):
+            parts[-1] = parts[-1][: -len(".py")]
+        if parts and parts[-1] == "__init__":
+            parts = parts[:-1]
+        dotted_parts = ".".join(parts).split(".")
+        for i in range(len(dotted_parts)):
+            suffix = ".".join(dotted_parts[i:])
+            index[suffix] = None if suffix in index else relpath
+    return index
+
+
+def _module_to_relpath(
+    indexes: dict[str, "FileIndex"],
+    module: str,
+    module_index: dict[str, str | None] | None = None,
+) -> str | None:
     """Maps a dotted module to the scanned file that defines it.
 
     Args:
@@ -1477,6 +1502,8 @@ def _module_to_relpath(indexes: dict[str, "FileIndex"], module: str) -> str | No
             when exactly one file matches; ``None`` when nothing or more
             than one matches (ambiguous provenance is never guessed).
     """
+    if module_index is not None:
+        return module_index.get(module)
     matches: list[str] = []
     for relpath in indexes:
         parts = relpath.replace("\\", "/").split("/")
@@ -1495,6 +1522,7 @@ def _resolve_base_root(
     relpath: str,
     name: str,
     visited: set[tuple[str, str]],
+    module_index: dict[str, str | None] | None = None,
 ) -> str | None:
     """Resolves one base simple name to its declarative ROOT identity.
 
@@ -1545,7 +1573,7 @@ def _resolve_base_root(
         # must root at Base, not at the mixin). When NOTHING resolves the
         # name is unprovable — None keeps every pair involving it flagged.
         for base in rec.bases:
-            resolved = _resolve_base_root(indexes, relpath, base, visited)
+            resolved = _resolve_base_root(indexes, relpath, base, visited, module_index)
             if resolved is not None:
                 return resolved
         return None
@@ -1568,14 +1596,16 @@ def _resolve_base_root(
         module = ".".join([*package, ref.module]) if ref.module else ".".join(package)
         if not module:
             return None
-    mapped = _module_to_relpath(indexes, module)
+    mapped = _module_to_relpath(indexes, module, module_index)
     if mapped is not None:
-        return _resolve_base_root(indexes, mapped, ref.name or name, visited)
+        return _resolve_base_root(indexes, mapped, ref.name or name, visited, module_index)
     return f"module:{module}.{ref.name}"
 
 
 def _table_base_identities(
-    indexes: dict[str, "FileIndex"], resource: dict
+    indexes: dict[str, "FileIndex"],
+    resource: dict,
+    module_index: dict[str, str | None] | None = None,
 ) -> set[str] | None:
     """The set of declarative root ids one table resource sits on.
 
@@ -1610,14 +1640,16 @@ def _table_base_identities(
             # its own registry, so ITS identity is the root.
             sites.add(f"root:{resource['source']}#{qname}")
             continue
-        resolved = _resolve_base_root(indexes, resource["source"], base, set())
+        resolved = _resolve_base_root(indexes, resource["source"], base, set(), module_index)
         if resolved is not None:
             sites.add(resolved)
     return sites or None
 
 
 def _provably_distinct(
-    indexes: dict[str, "FileIndex"], group: list[dict]
+    indexes: dict[str, "FileIndex"],
+    group: list[dict],
+    module_index: dict[str, str | None] | None = None,
 ) -> bool:
     """Whether every same-named declaration pair sits on a different root.
 
@@ -1631,7 +1663,7 @@ def _provably_distinct(
             so no collision is possible. Any unresolved or intersecting
             pair makes the group a finding candidate (fail closed).
     """
-    identities = [_table_base_identities(indexes, resource) for resource in group]
+    identities = [_table_base_identities(indexes, resource, module_index) for resource in group]
     for first in range(len(identities)):
         for second in range(first + 1, len(identities)):
             left = identities[first]
@@ -1664,12 +1696,15 @@ def _duplicate_findings(resources: list[dict], indexes: dict[str, "FileIndex"]) 
     for r in resources:
         if r["kind"] == "sqlalchemy.table" and r["attributes"].get("resourceName"):
             by_table.setdefault(r["attributes"]["resourceName"], []).append(r)
+    module_index = (
+        _build_module_index(indexes) if any(len(g) >= 2 for g in by_table.values()) else None
+    )
     findings: list[dict] = []
     for table_name in sorted(by_table):
         group = by_table[table_name]
         if len(group) < 2:
             continue
-        if _provably_distinct(indexes, group):
+        if _provably_distinct(indexes, group, module_index):
             continue
         sorted_group = sorted(
             group,

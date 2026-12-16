@@ -18,7 +18,7 @@ import re
 from collections import Counter, defaultdict
 
 from . import PLUGIN_ID
-from .scan import _module_to_relpath, _signal, loc
+from .scan import _build_module_index, _module_to_relpath, _signal, loc
 
 SA_MODULES = frozenset({"sqlalchemy", "sqlalchemy.orm"})
 TABLE_NAMES = frozenset({"Table", "table"})
@@ -250,11 +250,36 @@ def _binding_source(own, name):
     return None
 
 
-def _is_cursor(own, fn, name):
+def _binding_sources(own):
+    """First plain binding value per name in one scope, in one pass.
+
+    Mirrors ``_binding_source`` per name: ``ast.Assign`` (``ast.Name``
+    targets), ``ast.AnnAssign`` (keeping ``None`` as a present key for an
+    annotation-only binding), and ``ast.With``/``ast.AsyncWith``
+    (``ast.Name`` ``optional_vars``). First binding wins.
+    """
+    sources = {}
+    for node in own:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id not in sources:
+                    sources[target.id] = node.value
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id not in sources:
+                sources[node.target.id] = node.value
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if isinstance(item.optional_vars, ast.Name) and item.optional_vars.id not in sources:
+                    sources[item.optional_vars.id] = item.context_expr
+    return sources
+
+
+def _is_cursor(own, fn, name, bound_counts=None, binding_sources=None):
     """True when ``name`` is bound exactly once in the scope, to ``X.cursor()``, and is no parameter."""
-    if _bound_count(own, name) != 1 or any(p.arg == name for p in _param_nodes(fn)):
+    count = bound_counts[name] if bound_counts is not None else _bound_count(own, name)
+    if count != 1 or any(p.arg == name for p in _param_nodes(fn)):
         return False
-    source = _binding_source(own, name)
+    source = binding_sources.get(name) if binding_sources is not None else _binding_source(own, name)
     return isinstance(source, ast.Call) and isinstance(source.func, ast.Attribute) and source.func.attr == "cursor"
 
 
@@ -375,16 +400,25 @@ class _Walker:
         }
         self.celery_apps = {rel: _celery_bindings(tree, self.indexes[rel].imports) for rel, tree in trees.items()}
         self.module_bound = {rel: Counter(_bound_names(_own_nodes(tree.body))) for rel, tree in trees.items()}
+        self.module_index = _build_module_index(indexes)
+        self._class_tables = {}
+        self._literal_tables = {}
+        for t in self.tables:
+            if t[1] is not None:
+                key = (t[0], t[1].rsplit(".", 1)[-1])
+                self._class_tables[key] = None if key in self._class_tables else t
+            self._literal_tables[t[2]] = None if t[2] in self._literal_tables else t
 
     # -- name resolution ------------------------------------------------
 
-    def _rebound(self, rel, own, fn, name):
+    def _rebound(self, rel, own, fn, name, bound_counts=None, binding_sources=None):
         """True when ``name`` is bound other than by its one module-level import."""
         if self.module_bound[rel][name] != 1:
             return True
-        return _bound_count(own, name) > 0 or any(p.arg == name for p in _param_nodes(fn))
+        count = bound_counts[name] if bound_counts is not None else _bound_count(own, name)
+        return count > 0 or any(p.arg == name for p in _param_nodes(fn))
 
-    def _sa_symbol(self, rel, node, own=(), fn=None):
+    def _sa_symbol(self, rel, node, own=(), fn=None, bound_counts=None, binding_sources=None):
         """The sqlalchemy (or sqlalchemy.orm) name a node refers to, else None.
 
         ``own`` and ``fn`` are the calling scope: a name rebound there, or
@@ -394,11 +428,11 @@ class _Walker:
         if isinstance(node, ast.Name):
             ref = imports.get(node.id)
             if ref is not None and ref.level == 0 and ref.name is not None and ref.module in SA_MODULES:
-                return None if self._rebound(rel, own, fn, node.id) else ref.name
+                return None if self._rebound(rel, own, fn, node.id, bound_counts, binding_sources) else ref.name
             return None
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             ref = imports.get(node.value.id)
-            if ref is None or ref.level != 0 or self._rebound(rel, own, fn, node.value.id):
+            if ref is None or ref.level != 0 or self._rebound(rel, own, fn, node.value.id, bound_counts, binding_sources):
                 return None
             if ref.name is None and ref.module in SA_MODULES:
                 return node.attr
@@ -422,7 +456,7 @@ class _Walker:
         ref = self.indexes[rel].imports.get(local)
         if ref is None or ref.level != 0 or ref.name is None:
             return False
-        target = _module_to_relpath(self.indexes, ref.module)
+        target = _module_to_relpath(self.indexes, ref.module, self.module_index)
         return target is not None and ref.name in self.celery_apps[target]
 
     def _class_table(self, rel, name):
@@ -431,24 +465,19 @@ class _Walker:
         if ref is None:
             target, want = rel, name
         elif ref.level == 0 and ref.name is not None:
-            target = _module_to_relpath(self.indexes, ref.module)
+            target = _module_to_relpath(self.indexes, ref.module, self.module_index)
             if target is None:
                 return None
             want = ref.name
         else:
             return None
-        hits = [
-            t for t in self.tables
-            if t[1] is not None and t[0] == target and t[1].rsplit(".", 1)[-1] == want
-        ]
-        return hits[0] if len(hits) == 1 else None
+        return self._class_tables.get((target, want))
 
     def _literal_table(self, name):
         """The one table resource in the scan with this name, else None."""
-        hits = [t for t in self.tables if t[2] == name]
-        return hits[0] if len(hits) == 1 else None
+        return self._literal_tables.get(name)
 
-    def _table_of(self, rel, own, fn, node):
+    def _table_of(self, rel, own, fn, node, bound_counts=None, binding_sources=None):
         """The table an expression denotes.
 
         A model, ``M.__table__``, ``table("lit")``, or a name bound exactly
@@ -456,16 +485,17 @@ class _Walker:
         """
         if isinstance(node, ast.Name):
             is_param = any(p.arg == node.id for p in _param_nodes(fn))
-            source = _binding_source(own, node.id)
+            source = binding_sources.get(node.id) if binding_sources is not None else _binding_source(own, node.id)
             if not is_param and source is None:
                 return self._class_table(rel, node.id)
             # A parameter or a plain binding in this scope decides, not a model of that name.
-            if fn is None or is_param or _bound_count(own, node.id) != 1 or not isinstance(source, ast.Call):
+            count = bound_counts[node.id] if bound_counts is not None else _bound_count(own, node.id)
+            if fn is None or is_param or count != 1 or not isinstance(source, ast.Call):
                 return None
-            return self._table_of(rel, own, fn, source)
+            return self._table_of(rel, own, fn, source, bound_counts, binding_sources)
         if isinstance(node, ast.Attribute) and node.attr == "__table__" and isinstance(node.value, ast.Name):
             return self._class_table(rel, node.value.id)
-        if isinstance(node, ast.Call) and self._sa_symbol(rel, node.func, own, fn) == "table" and node.args:
+        if isinstance(node, ast.Call) and self._sa_symbol(rel, node.func, own, fn, bound_counts, binding_sources) == "table" and node.args:
             literal = _str_const(node.args[0])
             if literal is not None:
                 return self._literal_table(literal)
@@ -479,75 +509,76 @@ class _Walker:
                 return (rel, func.id)
             ref = self.indexes[rel].imports.get(func.id)
             if ref is not None and ref.level == 0 and ref.name is not None:
-                target = _module_to_relpath(self.indexes, ref.module)
+                target = _module_to_relpath(self.indexes, ref.module, self.module_index)
                 if target is not None and ref.name in self.funcs[target]:
                     return (target, ref.name)
             return None
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
             ref = self.indexes[rel].imports.get(func.value.id)
             if ref is not None and ref.level == 0 and ref.name is None:
-                target = _module_to_relpath(self.indexes, ref.module)
+                target = _module_to_relpath(self.indexes, ref.module, self.module_index)
                 if target is not None and func.attr in self.funcs[target]:
                     return (target, func.attr)
         return None
 
     # -- writers --------------------------------------------------------
 
-    def _is_session_ctor(self, rel, own, fn, node):
+    def _is_session_ctor(self, rel, own, fn, node, bound_counts=None, binding_sources=None):
         if not isinstance(node, ast.Call):
             return False
-        if self._sa_symbol(rel, node.func, own, fn) == "Session":
+        if self._sa_symbol(rel, node.func, own, fn, bound_counts, binding_sources) == "Session":
             return True
         return (
             isinstance(node.func, ast.Call)
-            and self._sa_symbol(rel, node.func.func, own, fn) == "sessionmaker"
+            and self._sa_symbol(rel, node.func.func, own, fn, bound_counts, binding_sources) == "sessionmaker"
         )
 
-    def _is_session_receiver(self, rel, own, fn, name):
+    def _is_session_receiver(self, rel, own, fn, name, bound_counts=None, binding_sources=None):
         """True when ``name`` is bound exactly once in the scope, to a session."""
         params = [p for p in _param_nodes(fn) if p.arg == name]
-        if len(params) + _bound_count(own, name) != 1:
+        count = bound_counts[name] if bound_counts is not None else _bound_count(own, name)
+        if len(params) + count != 1:
             return False
         if params:
             annotation = params[0].annotation
-            return annotation is not None and self._sa_symbol(rel, annotation, own, fn) == "Session"
-        source = _binding_source(own, name)
-        return source is not None and self._is_session_ctor(rel, own, fn, source)
+            return annotation is not None and self._sa_symbol(rel, annotation, own, fn, bound_counts, binding_sources) == "Session"
+        source = binding_sources.get(name) if binding_sources is not None else _binding_source(own, name)
+        return source is not None and self._is_session_ctor(rel, own, fn, source, bound_counts, binding_sources)
 
-    def _writes(self, rel, own, fn, call):
+    def _writes(self, rel, own, fn, call, bound_counts=None, binding_sources=None):
         """The tables one call writes, as a list of table tuples."""
-        symbol = self._sa_symbol(rel, call.func, own, fn)
+        symbol = self._sa_symbol(rel, call.func, own, fn, bound_counts, binding_sources)
         if symbol is not None:
-            return self._sa_writes(rel, own, fn, symbol, call)
+            return self._sa_writes(rel, own, fn, symbol, call, bound_counts, binding_sources)
         if isinstance(call.func, ast.Attribute):
-            return self._method_writes(rel, own, fn, call)
+            return self._method_writes(rel, own, fn, call, bound_counts, binding_sources)
         return []
 
-    def _sa_writes(self, rel, own, fn, symbol, call):
+    def _sa_writes(self, rel, own, fn, symbol, call, bound_counts=None, binding_sources=None):
         """Writes made by a sqlalchemy-imported call: ``insert(X)`` and ``text(S)``."""
         if symbol in WRITE_CALLS and call.args:
-            return _listed(self._table_of(rel, own, fn, call.args[0]))
+            return _listed(self._table_of(rel, own, fn, call.args[0], bound_counts, binding_sources))
         if symbol == "text" and call.args:
             return self._literal_write(_str_const(call.args[0]))
         return []
 
-    def _method_writes(self, rel, own, fn, call):
+    def _method_writes(self, rel, own, fn, call, bound_counts=None, binding_sources=None):
         """Writes made by a method call: ``X.__table__.insert()``, alembic ops, cursor literals and session adds."""
         func = call.func
         if func.attr in WRITE_CALLS and isinstance(func.value, ast.Attribute) and func.value.attr == "__table__":
-            return _listed(self._table_of(rel, own, fn, func.value))
+            return _listed(self._table_of(rel, own, fn, func.value, bound_counts, binding_sources))
         if not call.args:
             return []
         if func.attr == "bulk_insert" and self._is_alembic_op(rel, func.value):
-            return _listed(self._table_of(rel, own, fn, call.args[0]))
+            return _listed(self._table_of(rel, own, fn, call.args[0], bound_counts, binding_sources))
         if func.attr == "execute" and self._is_alembic_op(rel, func.value):
             return self._literal_write(_str_const(call.args[0]))
-        if func.attr == "execute" and isinstance(func.value, ast.Name) and _is_cursor(own, fn, func.value.id):
+        if func.attr == "execute" and isinstance(func.value, ast.Name) and _is_cursor(own, fn, func.value.id, bound_counts, binding_sources):
             return self._literal_write(_str_const(call.args[0]))
         if (
             func.attr in SESSION_ADD_CALLS
             and isinstance(func.value, ast.Name)
-            and self._is_session_receiver(rel, own, fn, func.value.id)
+            and self._is_session_receiver(rel, own, fn, func.value.id, bound_counts, binding_sources)
         ):
             return self._session_adds(rel, func.attr, call.args[0])
         return []
@@ -713,9 +744,11 @@ class _Walker:
             for rel, node, bodies in self._entries(category):
                 tables = set()
                 for brel, own, fn in bodies:
+                    bound_counts = Counter(_bound_names(own))
+                    binding_sources = _binding_sources(own)
                     for item in own:
                         if isinstance(item, ast.Call):
-                            tables.update(self._writes(brel, own, fn, item))
+                            tables.update(self._writes(brel, own, fn, item, bound_counts, binding_sources))
                 for table in sorted(tables - emitted, key=_table_key):
                     emitted.add(table)
                     out.append(_table_signal(table, category, loc(rel, node)))
