@@ -1,3 +1,7 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHttpDetector } from '../src/detector.js';
 import { describe, expect, it } from 'vitest';
 import { FRONTEND_CALL_TARGET_UNRESOLVED, HTTP_METHOD_DYNAMIC } from '@gate-forge/http-contract';
 import {
@@ -994,5 +998,207 @@ describe('client scan: element-access client calls', () => {
     });
     expect(result.calls).toEqual([expect.objectContaining({ method: 'PUT', rawPath: '/api/items' })]);
     expect(result.unresolved).toEqual([expect.objectContaining({ code: FRONTEND_CALL_TARGET_UNRESOLVED })]);
+  });
+});
+
+describe('scale and shared-ValueTable parity', () => {
+  it('scales linearly across hundreds of alias-imported client modules with byte-identical output', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gf-http-scale-'));
+    const clientScan = parseClientScanConfigDocument(
+      { clientSymbols: ['apiClient'] },
+      'test:scale',
+    );
+    const texts = new Map<string, string>([
+      ['src/client.ts', "import axios from 'axios';\nexport const apiClient = axios.create({ baseURL: '/api' });\n"],
+    ]);
+    try {
+      mkdirSync(join(root, 'src/pages'), { recursive: true });
+      for (let i = 0; i < 240; i += 1) {
+        texts.set(`src/pages/page_${String(i).padStart(3, '0')}.ts`, [
+          "import { apiClient } from '@/client';",
+          `export function load() { return apiClient.get('/v1/items/${i}'); }`,
+          // Representative page metadata makes repeated whole-set parsing measurable.
+          `export const columns = [${Array.from({ length: 24 }, (_, column) => `'field_${column}'`).join(', ')}];`,
+          '',
+        ].join('\n'));
+      }
+      for (const [file, text] of texts) writeFileSync(join(root, file), text);
+      const start = performance.now();
+      const result = await createHttpDetector({ root, clientScan }).discover(['src']);
+      const elapsed = performance.now() - start;
+      expect(result.unresolved).toEqual([]);
+      expect(result.resources).toHaveLength(240);
+      expect(result.resources.map((resource) => ({
+        kind: resource.kind,
+        source: resource.source,
+        attributes: resource.attributes,
+      }))).toEqual(Array.from({ length: 240 }, (_, i) => {
+        const file = `src/pages/page_${String(i).padStart(3, '0')}.ts`;
+        return {
+          kind: 'http.contract',
+          source: file,
+          attributes: {
+            role: 'frontend-call',
+            method: 'GET',
+            normalizedPath: `/api/v1/items/${i}`,
+            rawPath: `/v1/items/${i}`,
+            framework: 'apiClient',
+            callsites: [`${file}:2:32`],
+          },
+        };
+      }));
+      for (const i of [0, 119, 239]) {
+        const file = `src/pages/page_${String(i).padStart(3, '0')}.ts`;
+        const standalone = scanClientCalls(file, texts.get(file)!, clientScan, texts);
+        expect(standalone.unresolved).toEqual([]);
+        expect(standalone.calls).toHaveLength(1);
+        const call = standalone.calls[0]!;
+        const resource = result.resources.find((candidate) => candidate.source === file);
+        expect(resource).toMatchObject({
+          location: call.location,
+          attributes: {
+            method: call.method,
+            rawPath: call.rawPath,
+            normalizedPath: call.canonicalPath,
+            framework: call.framework,
+          },
+        });
+        expect(call.joinedBaseURL).toBe('/api');
+      }
+      expect(elapsed, 'HTTP discover elapsed ms').toBeLessThan(3_000);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('shared ValueTable is byte-identical to per-file scanClientCalls across base tiers, JSX props, and unproven holes', async () => {
+    const clientScan = parseClientScanConfigDocument({
+      clientSymbols: ['apiClient', 'localClient', 'conflictClient', 'unprovenClient', 'client'],
+      wrapperFunctions: [{ name: 'usePut', method: 'PUT', parameter: 'endpoint' }],
+    }, 'test:shared-parity');
+    const texts = new Map<string, string>(Object.entries({
+      'src/client.ts': `
+        import axios from 'axios';
+        export const apiClient = axios.create({ baseURL: '/api' });
+      `,
+      'src/local.ts': `
+        import axios from 'axios';
+        const localClient = axios.create({ baseURL: '/local' });
+        export function load() { return localClient.get('/items'); }
+      `,
+      'src/relative.ts': `
+        import { apiClient } from './client';
+        export function load() { return apiClient.get('/relative'); }
+      `,
+      'src/alias_a.ts': `
+        import { apiClient } from '@/client';
+        export function load() { return apiClient.get('/alias-a'); }
+      `,
+      'src/alias_b.ts': `
+        import { apiClient } from '@/client';
+        export function load() { return apiClient.get('/alias-b'); }
+      `,
+      'src/conflict_a.ts': `
+        import axios from 'axios';
+        export const conflictClient = axios.create({ baseURL: '/one' });
+      `,
+      'src/conflict_b.ts': `
+        import axios from 'axios';
+        export const conflictClient = axios.create({ baseURL: '/two' });
+      `,
+      'src/conflict_use_a.ts': `
+        import { conflictClient } from '@/conflict_a';
+        export function load() { return conflictClient.get('/conflict-a'); }
+      `,
+      'src/conflict_use_b.ts': `
+        import { conflictClient } from '@/conflict_a';
+        export function load() { return conflictClient.get('/conflict-b'); }
+      `,
+      'src/unproven.ts': `
+        import axios from 'axios';
+        export const unprovenClient = axios.create({ baseURL: runtimeBase() });
+      `,
+      'src/unproven_use_a.ts': `
+        import { unprovenClient } from '@/unproven';
+        export function load() { return unprovenClient.get('/unproven-a'); }
+      `,
+      'src/unproven_use_b.ts': `
+        import { unprovenClient } from '@/unproven';
+        export function load() { return unprovenClient.get('/unproven-b'); }
+      `,
+      'src/usePut.js': putHook,
+      'src/Action.jsx': `
+        import { usePut } from './usePut';
+        export function Action({ endpoint }) {
+          const save = usePut(endpoint);
+          return <button onClick={save}>save</button>;
+        }
+      `,
+      'src/PageA.jsx': `
+        import { Action } from './Action';
+        import { usePut } from './usePut';
+        export function PageA({ id }) {
+          usePut(\`/api/items/\${id}\`);
+          return <Action endpoint="/api/jsx-a" />;
+        }
+      `,
+      'src/PageB.jsx': `
+        import { Action } from './Action';
+        import { usePut } from './usePut';
+        export function PageB({ id }) {
+          usePut(\`/api/other/\${id}\`);
+          return <Action endpoint="/api/jsx-b" />;
+        }
+      `,
+      'src/cycle_a.ts': `
+        import { B } from './cycle_b';
+        export const A = B;
+        export function load() { return client.get(A); }
+      `,
+      'src/cycle_b.ts': `
+        import { A } from './cycle_a';
+        export const B = A;
+        export function load() { return client.get(B); }
+      `,
+    }).toSorted(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+    const expected = new Map([...texts].map(([file, text]) => [
+      file, scanClientCalls(file, text, clientScan, texts),
+    ]));
+    for (const [file, canonicalPath, joinedBaseURL] of [
+      ['src/local.ts', '/local/items', '/local'],
+      ['src/relative.ts', '/api/relative', '/api'],
+      ['src/alias_a.ts', '/api/alias-a', '/api'],
+      ['src/alias_b.ts', '/api/alias-b', '/api'],
+    ]) {
+      expect(expected.get(file!)?.calls).toEqual([
+        expect.objectContaining({ canonicalPath, joinedBaseURL }),
+      ]);
+      expect(expected.get(file!)?.unresolved).toEqual([]);
+    }
+    for (const file of [
+      'src/conflict_use_a.ts', 'src/conflict_use_b.ts',
+      'src/unproven_use_a.ts', 'src/unproven_use_b.ts',
+    ]) {
+      const result = expected.get(file)!;
+      expect(result.calls).toHaveLength(1);
+      expect(result.calls[0]).not.toHaveProperty('joinedBaseURL');
+      expect(result.unresolved).toEqual([]);
+    }
+    expect(expected.get('src/Action.jsx')?.calls).toEqual(expect.arrayContaining([
+      expect.objectContaining({ method: 'PUT', rawPath: '/api/jsx-a' }),
+      expect.objectContaining({ method: 'PUT', rawPath: '/api/jsx-b' }),
+    ]));
+    for (const file of ['src/PageA.jsx', 'src/PageB.jsx', 'src/cycle_a.ts', 'src/cycle_b.ts']) {
+      expect(expected.get(file)?.calls).toEqual([]);
+      expect(expected.get(file)?.unresolved).toEqual([
+        expect.objectContaining({ code: FRONTEND_CALL_TARGET_UNRESOLVED }),
+      ]);
+    }
+    // Keep the baseline scale test loadable before P3 introduces this module export.
+    const { createClientCallScanner } = await import('../src/client-calls.js');
+    const scanner = createClientCallScanner(clientScan, texts);
+    for (const [file, text] of texts) {
+      expect(scanner.scan(file, text), file).toEqual(expected.get(file));
+    }
   });
 });
