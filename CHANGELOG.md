@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.27.4
+
+- **Performance: `pack-sqlalchemy` discovery now indexes module suffixes,
+  per-body AST binding counts/sources, and table lookups in O(1) instead of
+  rescanning files and AST nodes per call, with byte-identical output.**
+- **Performance: `pack-http` discovery now shares one `ValueTable` (and its
+  parsed `FileModel` ASTs, `uniqueDeclaredBase` results, and
+  `jsxComponentIndex`) across all files in a `discover()` call, eliminating
+  O(N^2) re-parsing with byte-identical output.**
+
 ## 0.27.3
 
 - **Fixed: a declared collection read whose response the app's server

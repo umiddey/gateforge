@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -769,5 +769,163 @@ describe('unreferenced tables', () => {
       ['js_named', 'JsNamed'],
     ];
     for (const [table, cls] of named) expect(hits(sigs, table, cls), table).toHaveLength(0);
+  });
+});
+
+describe('scale and lookup parity', () => {
+  it('scales linearly across hundreds of modules and large migration bodies', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gf-sqlalchemy-scale-'));
+    try {
+      for (const dir of ['models', 'services', 'migrations/versions']) {
+        mkdirSync(join(root, dir), { recursive: true });
+      }
+      for (let i = 0; i < 20; i += 1) {
+        const suffix = String(i).padStart(3, '0');
+        writeFileSync(join(root, `models/m_${suffix}.py`), [
+          'from sqlalchemy import Column, Integer',
+          'from sqlalchemy.orm import declarative_base',
+          'Base = declarative_base()',
+          `class Model${suffix}(Base):`,
+          `    __tablename__ = "scale_rows_${suffix}"`,
+          '    id = Column(Integer, primary_key=True)',
+          '',
+        ].join('\n'));
+        writeFileSync(join(root, `services/h_${suffix}.py`), [
+          'from sqlalchemy.orm import Session',
+          `from models.m_${suffix} import Model${suffix}`,
+          'def write_row():',
+          '    session = Session()',
+          `    session.add(Model${suffix}(id=1))`,
+          '',
+        ].join('\n'));
+        const writes = Array.from({ length: 250 }, (_, n) => [
+          `    session.add(Model${suffix}(id=${n}))`,
+          `    sa.insert(Model${suffix}).values(id=${n})`,
+          `    op.execute("INSERT INTO scale_rows_${suffix} (id) VALUES (${n})")`,
+          '    write_row()',
+          `    session.execute(sa.update(Model${suffix}).values(id=${n}))`,
+        ][n % 5]).join('\n');
+        writeFileSync(join(root, `migrations/versions/${String(i + 1).padStart(4, '0')}_rev.py`), [
+          'from alembic import op',
+          'import sqlalchemy as sa',
+          'from sqlalchemy.orm import Session',
+          `from models.m_${suffix} import Model${suffix}`,
+          `from services.h_${suffix} import write_row`,
+          `revision = "${i + 1}"`,
+          `down_revision = ${i === 0 ? 'None' : `"${i}"`}`,
+          'def upgrade():',
+          '    session = Session()',
+          writes,
+          '',
+        ].join('\n'));
+      }
+      for (let i = 0; i < 340; i += 1) {
+        writeFileSync(join(root, `services/f_${String(i).padStart(3, '0')}.py`), `VALUE = ${i}\n`);
+      }
+      const paths = filesUnder(root);
+      const start = performance.now();
+      const sigs = await discover(root, { trustedInternalEntryPoints: ALL }, undefined, paths);
+      const elapsed = performance.now() - start;
+      expect(internality(sigs)).toHaveLength(20);
+      for (let i = 0; i < 20; i += 1) {
+        const suffix = String(i).padStart(3, '0');
+        const found = hits(sigs, `scale_rows_${suffix}`, `Model${suffix}`);
+        expect(found).toHaveLength(1);
+        expect(found[0]).toMatchObject({
+          assertion: 'migration',
+          basis: 'code-positive',
+          location: { file: `migrations/versions/${String(i + 1).padStart(4, '0')}_rev.py`, line: 8 },
+        });
+      }
+      expect(elapsed, 'SQLAlchemy discover elapsed ms').toBeLessThan(3_000);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves module suffix ambiguity and scope binding edge cases', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gf-sqlalchemy-parity-'));
+    try {
+      for (const dir of ['pkg_a', 'pkg_b', 'migrations/versions']) {
+        mkdirSync(join(root, dir), { recursive: true });
+      }
+      writeFileSync(join(root, '__init__.py'), '');
+      const tables = [
+        ['AmbiguousA', 'ambiguous_a_rows'],
+        ['AmbiguousB', 'ambiguous_b_rows'],
+        ['UniqueRow', 'unique_rows'],
+        ['AnnotatedRow', 'annotated_rows'],
+        ['CursorRow', 'cursor_rows'],
+        ['ReboundRow', 'rebound_rows'],
+        ['ControlRow', 'control_rows'],
+      ];
+      writeFileSync(join(root, 'models.py'), [
+        'from sqlalchemy import Column, Integer',
+        'from sqlalchemy.orm import declarative_base',
+        'Base = declarative_base()',
+        ...tables.flatMap(([cls, table]) => [
+          `class ${cls}(Base):`,
+          `    __tablename__ = "${table}"`,
+          '    id = Column(Integer, primary_key=True)',
+        ]),
+        '',
+      ].join('\n'));
+      for (const [file, table, fn] of [
+        ['pkg_a/shared.py', 'ambiguous_a_rows', 'write_shared'],
+        ['pkg_b/shared.py', 'ambiguous_b_rows', 'write_shared'],
+        ['pkg_a/unique_mod.py', 'unique_rows', 'write_unique'],
+      ]) {
+        writeFileSync(join(root, file!), [
+          'from alembic import op',
+          `def ${fn}():`,
+          `    op.execute("INSERT INTO ${table} (id) VALUES (1)")`,
+          '',
+        ].join('\n'));
+      }
+      writeFileSync(join(root, 'migrations/versions/0001_edges.py'), [
+        'from alembic import op',
+        'from sqlalchemy.orm import Session',
+        'from models import AnnotatedRow, ControlRow',
+        'from shared import write_shared',
+        'from unique_mod import write_unique',
+        'revision = "edges"',
+        'down_revision = None',
+        'def upgrade(conn):',
+        '    write_shared()',
+        '    write_unique()',
+        '    session: Session',
+        '    session = Session()',
+        '    session.add(AnnotatedRow())',
+        '    good_session = Session()',
+        '    good_session.add(ControlRow())',
+        '    with conn.cursor() as cur:',
+        '        cur.execute("INSERT INTO cursor_rows (id) VALUES (1)")',
+        '    with conn.cursor() as rebound_cur:',
+        '        rebound_cur = conn.cursor()',
+        '        rebound_cur.execute("INSERT INTO rebound_rows (id) VALUES (1)")',
+        '',
+      ].join('\n'));
+      const sigs = await discover(root, { trustedInternalEntryPoints: ALL });
+      expect(internality(sigs)).toHaveLength(3);
+      for (const [table, cls] of [
+        ['unique_rows', 'UniqueRow'], ['cursor_rows', 'CursorRow'], ['control_rows', 'ControlRow'],
+      ]) {
+        const found = hits(sigs, table!, cls);
+        expect(found).toHaveLength(1);
+        expect(found[0]).toMatchObject({
+          assertion: 'migration',
+          basis: 'code-positive',
+          location: { file: 'migrations/versions/0001_edges.py', line: 8 },
+        });
+      }
+      for (const [table, cls] of [
+        ['ambiguous_a_rows', 'AmbiguousA'], ['ambiguous_b_rows', 'AmbiguousB'],
+        ['annotated_rows', 'AnnotatedRow'], ['rebound_rows', 'ReboundRow'],
+      ]) {
+        expect(hits(sigs, table!, cls), table).toHaveLength(0);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

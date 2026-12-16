@@ -71,7 +71,7 @@ import {
   activeClientSymbolNamesIn,
   fileInServerScanRoots,
   parseClientScanConfigDocument,
-  scanClientCalls,
+  createClientCallScanner,
   type ClientCall,
   type ClientScanConfig,
 } from './client-calls.js';
@@ -366,10 +366,11 @@ export function createHttpDetector(options: HttpDetectorOptions = {}): HttpDetec
       // enforced inside scanClientCalls: files outside the roots return
       // empty there (no facts, no unresolved entries) while still
       // resolving product imports.
+      const scanner = createClientCallScanner(clientScan, texts);
       for (const sourceRel of [...texts.keys()].sort(compareStringsHttp)) {
         const text = texts.get(sourceRel);
         if (text === undefined) continue;
-        const result = scanClientCalls(sourceRel, text, clientScan, texts);
+        const result = scanner.scan(sourceRel, text);
         for (const clientCall of result.calls) {
           const fact = contractFactFromClientCall(clientCall, sourceRel);
           if (fact.ok) resources.push(fact.resource);

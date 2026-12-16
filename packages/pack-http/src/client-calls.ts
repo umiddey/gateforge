@@ -271,7 +271,7 @@ export function activeClientSymbolNamesIn(config: ClientScanConfig, file: string
     const name = typeof entry === 'string' ? entry : entry.name;
     if (clientSymbolActiveIn(config, name, file)) names.add(name);
   }
-  return [...names].sort();
+  return [...names].toSorted();
 }
 /**
  * One field the call site reads off this call's response: the name
@@ -351,15 +351,14 @@ const PAYLOAD_PROPERTY = 'data';
  * response-model field, so it is never collected — without this a
  * `res.data.map(...)` on a list endpoint would read as a missing field.
  */
-const NEVER_MODEL_FIELDS: Readonly<Record<string, boolean>> = {
-  at: true, catch: true, concat: true, constructor: true, entries: true, every: true,
-  filter: true, find: true, findIndex: true, flat: true, flatMap: true, finally: true,
-  forEach: true, get: true, has: true, headers: true, includes: true, indexOf: true,
-  join: true, keys: true, length: true, map: true, message: true, name: true, ok: true,
-  prototype: true, push: true, reduce: true, shift: true, slice: true, some: true,
-  sort: true, status: true, statusText: true, then: true, toJSON: true, toString: true,
-  unshift: true, values: true, valueOf: true,
-};
+const NEVER_MODEL_FIELDS: Readonly<Record<string, boolean>> = Object.fromEntries([
+  'at', 'catch', 'concat', 'constructor', 'entries', 'every', 'filter', 'find',
+  'findIndex', 'flat', 'flatMap', 'finally', 'forEach', 'get', 'has', 'headers',
+  'includes', 'indexOf', 'join', 'keys', 'length', 'map', 'message', 'name',
+  'ok', 'prototype', 'push', 'reduce', 'shift', 'slice', 'some', 'sort',
+  'status', 'statusText', 'then', 'toJSON', 'toString', 'unshift', 'values',
+  'valueOf',
+].map((name): [string, boolean] => [name, true]));
 
 /**
  * Members of the response envelope that decide whether the call
@@ -738,7 +737,7 @@ function responseReadsOf(
     ts.forEachChild(node, visit);
   };
   visit(scope);
-  const ordered = [...reads.values()].sort((left, right) => {
+  const ordered = [...reads.values()].toSorted((left, right) => {
     const where =
       (left.location.file < right.location.file ? -1 : left.location.file > right.location.file ? 1 : 0) ||
       left.location.line - right.location.line ||
@@ -753,17 +752,18 @@ function responseReadsOf(
     ordered.find((read) => read.chain === index) as ResponseRead;
   const chains = [...new Set(ordered.map((read) => read.chain))]
     .filter((index): index is number => index !== undefined)
-    .sort(
+    .toSorted(
       (left, right) =>
         firstOf(left).location.line - firstOf(right).location.line ||
         firstOf(left).location.col - firstOf(right).location.col,
     );
   const renumbered = new Map(chains.map((index, position) => [index, position]));
   return ordered.map((read) =>
-    read.chain === undefined ? read : { ...read, chain: renumbered.get(read.chain) ?? read.chain },
+    read.chain === undefined ? read : Object.assign({}, read, { chain: renumbered.get(read.chain) ?? read.chain }),
   );
+}
 
-  /** The key a binding element pulls off the object it destructures. */
+/** The key a binding element pulls off the object it destructures. */
   function bindingKey(element: ts.BindingElement): string {
     const declared = propertyNameText(element.propertyName);
     if (declared.length > 0) return declared;
@@ -839,7 +839,6 @@ function responseReadsOf(
       if (isPayloadNode) addRead(parent.name.text, parent);
     }
   }
-}
 
 const VERB_METHODS: ReadonlyMap<string, HttpMethod> = new Map([
   ['get', 'GET'],
@@ -979,6 +978,24 @@ function referencesRuntimeEnv(root: ts.Node): boolean {
   return found;
 }
 
+/** Whether `node` sits directly at module scope (no enclosing function or block). */
+function isModuleScope(node: ts.Node): boolean {
+  let current: ts.Node | undefined = node.parent;
+  while (current !== undefined) {
+    if (
+      ts.isFunctionDeclaration(current) ||
+      ts.isFunctionExpression(current) ||
+      ts.isArrowFunction(current) ||
+      ts.isMethodDeclaration(current) ||
+      ts.isBlock(current)
+    ) {
+      return false;
+    }
+    current = current.parent;
+  }
+  return true;
+}
+
 /** Collects module-scope constants and configured wrapper declarations. */
 function modelFile(source: ts.SourceFile, config: ClientScanConfig, file: string): FileModel {
   const constants = new Map<string, ts.Expression>();
@@ -994,22 +1011,6 @@ function modelFile(source: ts.SourceFile, config: ClientScanConfig, file: string
     string,
     ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression
   >();
-  const isModuleScope = (node: ts.Node): boolean => {
-    let current: ts.Node | undefined = node.parent;
-    while (current !== undefined) {
-      if (
-        ts.isFunctionDeclaration(current) ||
-        ts.isFunctionExpression(current) ||
-        ts.isArrowFunction(current) ||
-        ts.isMethodDeclaration(current) ||
-        ts.isBlock(current)
-      ) {
-        return false;
-      }
-      current = current.parent;
-    }
-    return true;
-  };
   const visit = (node: ts.Node): void => {
     if (
       (ts.isVariableStatement(node)) &&
@@ -1150,10 +1151,51 @@ export function scanClientCalls(
   config: ClientScanConfig,
   scannedFiles: ReadonlyMap<string, string>,
 ): ClientScanResult {
+  return runClientCallScan(file, sourceText, config, new ValueTable(config, scannedFiles));
+}
+
+/** Package-internal scanner sharing one ValueTable across files. */
+export interface ClientCallScanner {
+  scan(file: string, sourceText: string): ClientScanResult;
+}
+
+/** Creates a scanner that reuses parsed models and base proofs per scanned set. */
+export function createClientCallScanner(
+  config: ClientScanConfig,
+  scannedFiles: ReadonlyMap<
+    string,
+    string>,
+): ClientCallScanner {
+  return new SharedClientCallScanner(config, scannedFiles);
+}
+
+class SharedClientCallScanner implements ClientCallScanner {
+  private readonly table: ValueTable;
+
+  constructor(
+    private readonly config: ClientScanConfig,
+    scannedFiles: ReadonlyMap<
+    string,
+    string>,
+  ) {
+    this.table = new ValueTable(config, scannedFiles);
+  }
+
+  scan(file: string, sourceText: string): ClientScanResult {
+    return runClientCallScan(file, sourceText, this.config, this.table);
+  }
+}
+
+function runClientCallScan(
+  file: string,
+  sourceText: string,
+  config: ClientScanConfig,
+  table: ValueTable,
+): ClientScanResult {
   if (!fileInClientScanRoots(config, file)) return { calls: [], unresolved: [] };
-  const source = parseSource(sourceText, file);
-  const table = new ValueTable(config, scannedFiles);
   const model = table.modelOf(file);
+  const source =
+    model !== undefined && table.scannedFiles.get(file) === sourceText ? model.source : parseSource(sourceText, file);
   const calls: ClientCall[] = [];
   const unresolved: ClientScanUnresolved[] = [];
   const wrapperSpans = modeledWrapperSpans(model, config, file);
@@ -1801,7 +1843,7 @@ function recordRawTargets(
     if (!unique.has(item.canonical)) unique.set(item.canonical, { raw: item.raw, joined: item.joined });
   }
   const many = unique.size > 1;
-  const ordered = [...unique.entries()].sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
+  const ordered = [...unique.entries()].toSorted((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
   for (const [canonical, item] of ordered) {
     calls.push({
       method,
@@ -1879,6 +1921,7 @@ class ValueTable {
   private readonly models = new Map<string, FileModel>();
   private readonly evaluating = new Set<string>();
   private readonly baseMemo = new Map<string, string | undefined>();
+  private readonly uniqueBaseMemo = new Map<string, string | undefined>();
   /** Renderings that kept an unproven hole (`${}`/`?` slot, dropped host). */
   private unprovenHoles = 0;
 
@@ -2246,16 +2289,24 @@ class ValueTable {
    * visited in sorted order; the verdict is a pure function of the set.
    */
   private uniqueDeclaredBase(symbol: string): string | undefined {
+    if (this.uniqueBaseMemo.has(symbol)) return this.uniqueBaseMemo.get(symbol);
     let unique: string | undefined;
-    for (const candidateFile of [...this.scannedFiles.keys()].sort()) {
+    for (const candidateFile of [...this.scannedFiles.keys()].toSorted()) {
       if (!fileInClientScanRoots(this.config, candidateFile)) continue;
       const initializer = this.modelOf(candidateFile)?.constants.get(symbol);
       if (initializer === undefined) continue;
       const proof = this.creationInitializerBase(initializer, candidateFile, new Set([`${candidateFile}::${symbol}`]));
-      if (proof.state !== 'proven') return undefined;
+      if (proof.state !== 'proven') {
+        this.uniqueBaseMemo.set(symbol, undefined);
+        return undefined;
+      }
       if (unique === undefined) unique = proof.base;
-      else if (unique !== proof.base) return undefined;
+      else if (unique !== proof.base) {
+        this.uniqueBaseMemo.set(symbol, undefined);
+        return undefined;
+      }
     }
+    this.uniqueBaseMemo.set(symbol, unique);
     return unique;
   }
 
@@ -3784,7 +3835,7 @@ function jsxComponentIndex(table: ValueTable): JsxComponentIndex {
   const cached = jsxComponentIndexCache.get(table);
   if (cached !== undefined) return cached;
   const index: JsxComponentIndex = { components: new Map(), usages: new Map() };
-  for (const file of [...table.scannedFiles.keys()].sort()) {
+  for (const file of [...table.scannedFiles.keys()].toSorted()) {
     const model = table.modelOf(file);
     if (model === undefined) continue;
     for (const [name, fn] of model.functions) {
@@ -4027,8 +4078,8 @@ function usagePropBindings(
       continue;
     }
     let presentWithoutValue = false;
-    for (const attribute of site.element.attributes.properties) {
-      if (ts.isJsxAttribute(attribute) && ts.isIdentifier(attribute.name) && attribute.name.text === propName) {
+    for (const candidate of site.element.attributes.properties) {
+      if (ts.isJsxAttribute(candidate) && ts.isIdentifier(candidate.name) && candidate.name.text === propName) {
         presentWithoutValue = true;
         break;
       }
